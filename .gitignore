@@ -1,7 +1,8 @@
 # FinalHalo
 
 .DS_Store
-build/
+# 本地构建产物
+/build/
 *.db
 .finalhalo/
 data/
@@ -10,10 +11,10 @@ __pycache__/
 *.pyc
 experiments/
 /finalhalo
-/scripts/Dockerfile.*
-/scripts/*bench*.sh
-/scripts/*bench*.py
-/scripts/deploy-kali.sh
+
+# 仅公开构建脚本
+/scripts/*
+!/scripts/build.sh
 
 # 本地文档目录（不入库）
 docs/

@@ -14,7 +14,7 @@ type Profile struct {
 const DefaultName = "default"
 
 // defaultAgentPrompt 提供能力入口和简短的交接记录原则。
-const defaultAgentPrompt = `用 read_file 读文件、write_file 写文件、python3 执行 Python 代码、bash 执行 Shell 命令，python3 和 bash 默认在当前会话工作目录执行。用 history 浏览、搜索本会话的历史消息，按 ID 查阅历史正文。需要交接或后续复用时，简记已验证的结论和未解决的问题，必要时附原始证据引用。`
+const defaultAgentPrompt = `在 bash 中用 skills-manager-cli 查阅技能，用 read_file 读文件、write_file 写文件、python3 执行 Python 代码、bash 执行 Shell 命令，python3 和 bash 默认在当前会话工作目录执行。用 history 浏览、搜索本会话的历史消息，按 ID 查阅历史正文。需要交接或后续复用时，简记已验证的结论和未解决的问题，必要时附原始证据引用。`
 
 var profiles = map[string]Profile{
 	DefaultName: {Prompt: defaultAgentPrompt, Once: false, ToolCall: true},

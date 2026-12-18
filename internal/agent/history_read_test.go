@@ -37,20 +37,18 @@ func TestHistorySearch(t *testing.T) {
 
 func TestExpandHistoryThroughModel(t *testing.T) {
 	for _, tc := range []struct {
-		name                            string
-		auto, capacity, archiveOnResume bool
-		window                          int
+		name                  string
+		auto, archiveOnResume bool
+		window                int
 	}{
-		{"standard-micro", false, false, false, 60000},
-		{"standard-auto", true, false, false, 60000},
-		{"capacity-micro", false, true, true, 45000},
-		{"capacity-auto", true, true, false, 60000},
+		{"capacity-micro", false, true, 45000},
+		{"capacity-auto", true, false, 60000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			auto := tc.auto
 			s := newScriptable(t, toolCallChunksWithID("read", 500, "history", `{"action":"expand","id":3}`), contentChunks("ok"), contentChunks("resume"))
 			a, db := newTestAgent(t, s)
-			a.comp = compaction.New(compaction.Config{ContextWindow: tc.window, MaxOutputTokens: 1000, KeepRecent: 2, CapacityOnly: tc.capacity})
+			a.comp = compaction.New(compaction.Config{ContextWindow: tc.window, MaxOutputTokens: 1000, KeepRecent: 2})
 			sess, _ := db.NewSession("")
 			seed := []llm.Message{{Role: "user", Content: "initial-goal"}}
 			for i := 0; i < 6; i++ {

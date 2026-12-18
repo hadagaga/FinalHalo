@@ -3,7 +3,15 @@
 English · [简体中文](README_zh.md)
 
 > [!WARNING]
-> **Security Notice** — The `bash` and `python3` tools execute model-generated commands and code directly with the permissions of the current process. FinalHalo has **no built-in sandbox**. Run it in an isolated Docker container or VM. Mount only the files needed for the task and keep host credentials and the Docker socket out of reach.
+> **Security notice and disclaimer**
+>
+> FinalHalo is a minimal agent harness. It provides no built-in sandbox, command approval step or privilege isolation. The `bash` and `python3` tools run model-generated commands and code with the permissions of the current process.
+>
+> **Unauthorized penetration testing, attacks and unlawful activity are strictly prohibited.** Obtain explicit permission before testing and stay within the authorized scope. Follow all applicable laws.
+>
+> Use FinalHalo at your own risk. To the fullest extent permitted by law, the authors and contributors accept no liability for losses or legal consequences resulting from use, misuse or abuse of this project.
+>
+> Run FinalHalo in an isolated Docker container or VM. Mount only the files needed for the task and keep host credentials and the Docker socket out of reach.
 
 FinalHalo is a Go agent runtime for long-running tasks. Use the terminal interface to inspect context and resource usage as a task runs, or use the `run` command to capture a result in a script.
 
@@ -48,8 +56,8 @@ flowchart TD
   A --> J[JSONL audit log]
 ```
 
-- **Context management** keeps recent messages available and folds older tool output as the context window fills. The default `capacity` mode delays folding to preserve a stable prompt prefix. Choose `standard` for routine folding.
-- **Resource budgets** limit the root task by tokens and elapsed time. Async subagents receive leases from that budget and can pause for renewal. The [example configuration](config.toml.example) allows 10 million tokens and 30 minutes. Adjust `root_tokens` and `root_seconds` under `[exploration]` to fit your cost and time limits.
+- **Context management** keeps recent messages available and folds older tool output as the context window fills. The only supported mode, `capacity`, delays folding to preserve a stable prompt prefix.
+- **Resource budgets** limit the root task by tokens and elapsed time. Async subagents receive leases from that budget and can pause for renewal. The [example configuration](config.toml.example) allows 100 million tokens and 2 hours. Adjust `root_tokens` and `root_seconds` under `[exploration]` to fit your cost and time limits.
 - **Session history** persists in SQLite. Treat the database and JSONL audit logs as sensitive because they can contain task inputs and tool output.
 
 Configuration lookup starts with `-config`, then checks `FINALHALO_CONFIG`, `./config.toml` and `~/.finalhalo/config.toml` in order.

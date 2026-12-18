@@ -3,7 +3,15 @@
 [English](README.md) · 简体中文
 
 > [!WARNING]
-> **安全边界（Security Notice）** `bash` 和 `python3` 直接以当前进程权限执行模型生成的命令和代码。FinalHalo 没有内置沙箱。建议在独立的 Docker 容器或虚拟机中运行，仅挂载任务所需文件，避免暴露宿主机凭据和 Docker 套接字。
+> **安全声明与免责声明**
+>
+> FinalHalo 采用极简的薄 Harness 设计，不提供内置沙箱、命令审批或执行权限隔离。`bash` 和 `python3` 直接以当前进程权限执行模型生成的命令和代码。
+>
+> **严禁使用本项目进行任何未经授权的渗透测试、网络攻击或其他违法违规活动。** 测试前必须取得明确授权，严格遵守授权范围及适用法律法规。
+>
+> 使用者应自行承担使用本项目产生的风险。在适用法律允许的最大范围内，项目作者及贡献者不对因使用、误用或滥用本项目造成的任何损失或法律后果承担责任。
+>
+> 强烈建议仅在隔离的 Docker 容器或虚拟机中运行。仅挂载任务所需文件，避免暴露宿主机凭据和 Docker 套接字。
 
 FinalHalo 是一个面向长程复杂任务的 Go Agent 运行时与终端交互工具（TUI）。项目采用**薄 Harness** 设计思路，在保持高 KV Cache 命中率的同时，提供上下文可见性管理、动态资源预算与异步子代理租约调度，以及完整的会话持久化与审计能力。
 
@@ -71,7 +79,7 @@ go build -o finalhalo ./cmd/finalhalo
 | 配置段 | 说明 | 关键参数 / 环境变量 |
 | --- | --- | --- |
 | `[llm]` | OpenAI 兼容模型连接 | `base_url` (`FINALHALO_BASE_URL`), `api_key` (`FINALHALO_API_KEY`), `model` (`FINALHALO_MODEL`), `timeout` |
-| `[context]` | 上下文窗口与压缩策略 | `micro_mode` (`capacity` / `standard`), `context_window`, `max_output_tokens`, `keep_recent` |
+| `[context]` | 上下文窗口与压缩策略 | `micro_mode` (仅支持 `capacity`), `context_window`, `max_output_tokens`, `keep_recent` |
 | `[paths]` | 数据与资源目录 | `data_dir` (`FINALHALO_DATA_DIR`), `db_file` (`FINALHALO_DB`), `memory_dir`, `tool_dir`, `skills_dir` |
 | `[tools]` | 内置工具执行限制 | `max_tool_output`, `exec_timeout`, `max_read_lines` |
 | `[subagent]` | 异步子代理并发控制 | `max_concurrent` (`FINALHALO_MAX_SUBAGENTS`) |

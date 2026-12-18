@@ -19,8 +19,6 @@ type Config struct {
 	MaxOutputTokens int
 	// KeepRecent AutoCompact 优先保留的尾部消息数（默认 8）。
 	KeepRecent int
-	// CapacityOnly 仅在容量紧张或溢出重试时执行 Micro。
-	CapacityOnly bool
 }
 
 func (c *Config) defaults() {
@@ -40,7 +38,6 @@ const (
 	assistantMinBytes     = 1500
 	assistantPreviewChars = 300
 	microMinClearBytes    = 500   // 跳过短结果（保留状态/flag等关键短输出）
-	microMinSavingsTokens = 15000 // 滞回最小释放收益，避免频繁打碎 KV Cache
 	toolResultGrowthGuess = 15000 // 单轮工具结果增长估计
 )
 
@@ -110,22 +107,6 @@ func (c *Compactor) buffer() int {
 
 func (c *Compactor) autoThreshold() int { return c.effectiveWindow() - c.buffer() }
 
-func (c *Compactor) microThreshold() int {
-	t := c.effectiveWindow() * 4 / 10
-	if t > 60000 {
-		return 60000
-	}
-	return t
-}
-
-func (c *Compactor) microMinSavings() int {
-	s := c.effectiveWindow() / 10
-	if s > microMinSavingsTokens {
-		return microMinSavingsTokens
-	}
-	return s
-}
-
 func (c *Compactor) maxTurnGrowth() int { return c.reservedForOutput() + toolResultGrowthGuess }
 
 // predictiveOver 预测下一轮（含工具结果增长）是否溢出。
@@ -182,7 +163,7 @@ type PreResult struct {
 }
 
 // Pre 在每次模型请求前处理历史（计入 system+tools 固定开销 fixedOverhead）：
-// 先按阈值/滞回执行 MicroCompact 清旧工具结果，再按阈值/预测触发 AutoCompact。
+// 容量紧张时先执行 MicroCompact 清旧工具结果，再按阈值/预测触发 AutoCompact。
 // MicroCompact 只改内存视图；AutoCompact 的 boundary 由调用方持久化（Added）。
 func (c *Compactor) Pre(ctx context.Context, msgs []llm.Message, inputTokens, fixedOverhead int) PreResult {
 	if c.cfg.ContextWindow <= 0 {
@@ -205,20 +186,16 @@ func (c *Compactor) compact(ctx context.Context, msgs []llm.Message, inputTokens
 		tok = before + overhead
 	}
 	urgent := reactive || tok >= c.autoThreshold() || c.predictiveOver(tok)
-	skip := !reactive && tok <= c.microThreshold()
-	if c.cfg.CapacityOnly {
-		skip = !urgent
-	}
 	if before < 0 {
 		// 每字节权重至多 1.5，故 localTokens 至多为字节数的一半。
 		// 低锚点只在上界也安全时省去正文扫描。
-		if !skip || messageSize(msgs, func(s string) int { return len(s) })/2+overhead > c.effectiveWindow() {
+		if urgent || messageSize(msgs, func(s string) int { return len(s) })/2+overhead > c.effectiveWindow() {
 			before = localTokens(msgs)
 		}
 	}
 	localOver := before >= 0 && before+overhead > c.effectiveWindow()
-	if skip && !localOver {
-		log.Debug("前置检查未达阈值，跳过压缩", "event", "compact.pre_skip", "tokens", tok, "micro_threshold", c.microThreshold(), "msgs", len(msgs))
+	if !urgent && !localOver {
+		log.Debug("前置检查未达阈值，跳过压缩", "event", "compact.pre_skip", "tokens", tok, "auto_threshold", c.autoThreshold(), "msgs", len(msgs))
 		return PreResult{Msgs: msgs}
 	}
 	trigger := "auto"
@@ -226,7 +203,7 @@ func (c *Compactor) compact(ctx context.Context, msgs []llm.Message, inputTokens
 		trigger = "reactive"
 		log.Warn("触发溢出 Reactive 压缩", "event", "compact.reactive_start", "before_tokens", tok, "msgs", len(msgs))
 	}
-	work, cleared, after := c.applyMicroCompact(ctx, msgs, before, urgent || localOver)
+	work, cleared, after := c.applyMicroCompact(ctx, msgs, before)
 	microChanged := after < before
 	if microChanged && !reactive {
 		tok = max(after+overhead, inputTokens-max(0, before-after))
@@ -427,7 +404,7 @@ func foldGroup(group []llm.Message) ([]llm.Message, int) {
 	return out, n
 }
 
-func (c *Compactor) applyMicroCompact(ctx context.Context, msgs []llm.Message, before int, urgent bool) ([]llm.Message, int, int) {
+func (c *Compactor) applyMicroCompact(ctx context.Context, msgs []llm.Message, before int) ([]llm.Message, int, int) {
 	cut := microCut(msgs)
 	_, assistantCut := c.workingBounds(msgs)
 	var out []llm.Message
@@ -477,7 +454,7 @@ func (c *Compactor) applyMicroCompact(ctx context.Context, msgs []llm.Message, b
 	}
 	out = append(out, msgs[last:]...)
 	after := localTokens(out)
-	if after >= before || (!urgent && before-after < c.microMinSavings()) {
+	if after >= before {
 		return msgs, 0, before
 	}
 	logging.FromContext(ctx, "compaction").Info("折叠历史消息", "event", "compact.micro", "cleared", n, "tokens_before", before, "tokens_after", after)

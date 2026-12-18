@@ -17,7 +17,7 @@ timeout  = 600                           # 单次请求超时（秒，默认 600
 # [context] 上下文窗口与压缩策略
 # ==============================================================================
 [context]
-micro_mode        = "capacity"           # capacity 默认仅在容量紧张时折叠，standard 常规折叠，env: FINALHALO_MICRO_MODE
+micro_mode        = "capacity"           # 仅支持 capacity，容量紧张时折叠，env: FINALHALO_MICRO_MODE
 context_window    = 256000               # 软上限 tokens（默认 256000，防超长注意力分散），env: FINALHALO_CONTEXT_WINDOW
 max_output_tokens = 8000                 # 模型最大输出预留（默认 8000），env: FINALHALO_MAX_OUTPUT_TOKENS
 keep_recent       = 8                    # AutoCompact 尾部强制保留条数（默认 8），env: FINALHALO_KEEP_RECENT
@@ -50,9 +50,8 @@ max_concurrent      = 2                  # 最大并发子代理 goroutine 数�
 # [exploration] 资源预算与租约
 # ==============================================================================
 [exploration]
-# 长程任务可按费用和时间限制调大以下两项。
-root_tokens           = 10000000
-root_seconds          = 1800
+root_tokens           = 100000000
+root_seconds          = 7200
 parent_token_reserve  = 2000000
 max_lease_seconds     = 900
 max_execs             = 16

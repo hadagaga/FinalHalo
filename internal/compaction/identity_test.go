@@ -50,11 +50,11 @@ func TestRepeatedIDsAreLocalToToolGroup(t *testing.T) {
 		msgs = append(msgs, mkToolPair("same", "bash", "#literal"+strings.Repeat("a", 1000))...)
 	}
 	msgs = assignIDs(msgs)
-	out, n, _ := c.applyMicroCompact(t.Context(), msgs, localTokens(msgs), true)
+	out, n, _ := c.applyMicroCompact(t.Context(), msgs, localTokens(msgs))
 	if n != 1 || !out[0].MicroCleared || out[11].Content != msgs[11].Content {
 		t.Fatal("incorrect recent window", n)
 	}
-	if _, n, _ := c.applyMicroCompact(t.Context(), out, localTokens(out), true); n != 0 {
+	if _, n, _ := c.applyMicroCompact(t.Context(), out, localTokens(out)); n != 0 {
 		t.Fatal("already cleared")
 	}
 }
@@ -74,7 +74,7 @@ func TestMicroLongArgumentsAndUser(t *testing.T) {
 	if !strings.HasPrefix(msgs[0].Content, "HEAD") || !strings.HasSuffix(msgs[0].Content, "TAIL") || !strings.Contains(msgs[0].Content, "#1") {
 		t.Fatal("user")
 	}
-	out, n, _ := New(Config{}).applyMicroCompact(t.Context(), msgs, localTokens(msgs), true)
+	out, n, _ := New(Config{}).applyMicroCompact(t.Context(), msgs, localTokens(msgs))
 	if n != 0 || !reflect.DeepEqual(out, msgs) {
 		t.Fatal(n, out[1].Content)
 	}

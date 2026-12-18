@@ -174,8 +174,7 @@ func TestInvariant2_EndToEndRecoveryEquivalence(t *testing.T) {
 
 func TestInvariant3_LoopStatConsistency(t *testing.T) {
 	t.Run("NoSingleStepLag", func(t *testing.T) {
-		// 上一轮 ptok=52000 未超 microThreshold(60000)，本轮工具一次性输出 29KB（~9.6K tok）使实际超过 60000，
-		// 下一请求发出前必须立刻触发 MicroCompact（前 2 条 28KB 共省 ~18.6K > 15K 滞回），绝不允许因上次 ptok 滞后而放行。
+		// 52K 锚点加上新增工具输出后超过 60K 预测边界，下一请求前应立即折叠。
 		s := newScriptable(t,
 			toolCallChunksWithID("l1", 10000, "bash", `{"command":"python3 -c 'print(\"A\"*28000)'"}`),
 			toolCallChunksWithID("l2", 20000, "bash", `{"command":"python3 -c 'print(\"B\"*28000)'"}`),
@@ -193,7 +192,7 @@ func TestInvariant3_LoopStatConsistency(t *testing.T) {
 		}
 		defer db.Close()
 
-		comp := compaction.New(compaction.Config{ContextWindow: 256000, MaxOutputTokens: 8000, KeepRecent: 2})
+		comp := compaction.New(compaction.Config{ContextWindow: 91000, MaxOutputTokens: 8000, KeepRecent: 2})
 		a := New(llm.NewClient(llm.Config{BaseURL: s.srv.URL, APIKey: "dummy", Model: "mock"}), db, comp)
 		sess, _ := db.NewSession("")
 		if _, err := a.Run(context.Background(), sess.ID, "测试单步增量感知", "", Callbacks{}); err != nil {
@@ -218,7 +217,7 @@ func TestInvariant3_LoopStatConsistency(t *testing.T) {
 		for i := 0; i < 7; i++ {
 			pt := 30000
 			if i == 6 {
-				pt = 45000 // > 39600，允许 Turn 1 内触发 MicroCompact
+				pt = 55000 // 加上本轮工具输出后超过预测边界。
 			}
 			scripts = append(scripts, toolCallChunksWithID(fmt.Sprintf("ct%d", i), pt, "bash", `{"command":"python3 -c 'print(\"X\"*28000)'"}`))
 		}
@@ -234,8 +233,8 @@ func TestInvariant3_LoopStatConsistency(t *testing.T) {
 		}
 		defer db.Close()
 
-		// ContextWindow=100000, MaxOutput=1000 -> microThreshold=39600, microMinSavings=9900
-		comp := compaction.New(compaction.Config{ContextWindow: 100000, MaxOutputTokens: 1000, KeepRecent: 2})
+		// 预测边界为 60K，重载原始历史时应重新折叠。
+		comp := compaction.New(compaction.Config{ContextWindow: 77000, MaxOutputTokens: 1000, KeepRecent: 2})
 		a := New(llm.NewClient(llm.Config{BaseURL: s.srv.URL, APIKey: "dummy", Model: "mock"}), db, comp)
 		sess, _ := db.NewSession("")
 
@@ -341,7 +340,7 @@ func TestE1_RunPreMicroNextIterAndCrossRunReload(t *testing.T) {
 		scripts = append(scripts, toolCallChunksWithID(fmt.Sprintf("e1_%d", i), 2000+i*100, "bash",
 			fmt.Sprintf(`{"command":"python3 -c 'print(\"E1_MARKER_%d_\" + \"Z\"*12000)'"}`, i)))
 	}
-	// Iter 7 返回 ptok=25000，使 Iter 8 进入 MicroCompact (>23200) 但低于 AutoCompact (45000)
+	// Iter 7 返回 ptok=25000，加上本轮工具输出后超过预测边界。
 	scripts = append(scripts, toolCallChunksWithID("e1_6", 25000, "bash",
 		`{"command":"python3 -c 'print(\"E1_MARKER_6_\" + \"Z\"*12000)'"}`))
 	// Req #8 (Iter 8): 达到 MicroCompact 阈值，Pre 触发 E1，第 8 次响应为最终回复
@@ -359,7 +358,7 @@ func TestE1_RunPreMicroNextIterAndCrossRunReload(t *testing.T) {
 	defer db.Close()
 
 	comp := compaction.New(compaction.Config{
-		ContextWindow:   60000,
+		ContextWindow:   46000,
 		MaxOutputTokens: 2000,
 		KeepRecent:      4,
 	})

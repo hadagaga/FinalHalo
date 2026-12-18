@@ -117,7 +117,7 @@ func TestSummaryFailureAndLimits(t *testing.T) {
 func TestPureAssistantExpand(t *testing.T) {
 	s := newScriptable(t, toolCallChunks("history", `{"action":"expand","id":1,"offset":2,"limit":1}`), contentChunks("done"))
 	a, db := newTestAgent(t, s)
-	a.comp = compaction.New(compaction.Config{KeepRecent: 1})
+	a.comp = compaction.New(compaction.Config{ContextWindow: 96000, KeepRecent: 1})
 	sess, _ := db.NewSession("")
 	body := strings.Repeat("文", 22000) + "\nMIDDLE_EVIDENCE\n" + strings.Repeat("文", 22000)
 	if err := db.SaveMessage(sess.ID, llm.Message{Role: "assistant", Content: body}); err != nil {

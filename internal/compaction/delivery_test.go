@@ -21,7 +21,7 @@ func TestCompactDelivery(t *testing.T) {
 	c := New(Config{ContextWindow: 128000})
 	m := deliveryFixture(6, 6000, "a")
 	m[4].Content = strings.Repeat("x", 328000)
-	// 等窗与超一 token，唯一可折旧组的收益低于滞回值。
+	// 等窗与超一 token，仅超窗时折叠旧组。
 	oh := c.effectiveWindow() - localTokens(m)
 	if oh < 0 {
 		t.Fatal(oh)
@@ -104,13 +104,7 @@ func TestCompactMarkerAcrossUser(t *testing.T) {
 
 func TestCapacityOnly(t *testing.T) {
 	m := deliveryFixture(8, 30000, "x")
-	cfg := Config{ContextWindow: 128000}
-	standard := New(cfg)
-	cfg.CapacityOnly = true
-	capacity := New(cfg)
-	if !standard.Pre(t.Context(), m, 80000, 500).MicroChanged {
-		t.Fatal("standard threshold")
-	}
+	capacity := New(Config{ContextWindow: 128000})
 	if got := capacity.Pre(t.Context(), m, 80000, 500); got.Err != nil || got.MicroChanged || got.Fired || !reflect.DeepEqual(got.Msgs, m) {
 		t.Fatal("premature capacity fold")
 	}

@@ -203,7 +203,7 @@ func TestMicroMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg, err := Load(path)
-		if mode == "invalid" {
+		if mode == "invalid" || mode == "standard" {
 			if err == nil {
 				t.Fatal("invalid mode accepted")
 			}

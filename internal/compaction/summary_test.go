@@ -42,7 +42,7 @@ func TestSummaryProjection(t *testing.T) {
 }
 
 func TestPureAssistantMicro(t *testing.T) {
-	c := New(Config{KeepRecent: 1})
+	c := New(Config{ContextWindow: 96000, KeepRecent: 1})
 	long := "HEAD" + strings.Repeat("文", 45000) + "TAIL"
 	msgs := assignIDs([]llm.Message{mkAsst(long), mkAsst("keep")})
 	r := c.Pre(t.Context(), msgs, 0, 0)
@@ -53,13 +53,13 @@ func TestPureAssistantMicro(t *testing.T) {
 	if len([]rune(body)) != 300 || !strings.Contains(body, "#1") || !strings.HasPrefix(body, "HEAD") || !strings.HasSuffix(body, "TAIL") {
 		t.Fatal("invalid preview")
 	}
-	if again := c.Pre(t.Context(), r.Msgs, 80000, 0); again.MicroChanged || again.Msgs[0].Content != body {
+	if again, _, _ := c.applyMicroCompact(t.Context(), r.Msgs, localTokens(r.Msgs)); again[0].Content != body {
 		t.Fatal("folded twice")
 	}
 	pair := mkToolPair("id", "bash", "ok")
 	pair[0].Content = long
 	mixed := assignIDs(append(pair, mkAsst(long)))
-	if r := c.Pre(t.Context(), mixed, 80000, 0); r.MicroChanged || r.Msgs[0].Content != long || r.Msgs[2].Content != long {
+	if out, _, _ := c.applyMicroCompact(t.Context(), mixed, localTokens(mixed)); out[0].Content != long || out[2].Content != long {
 		t.Fatal("mixed or recent changed")
 	}
 }

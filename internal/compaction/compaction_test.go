@@ -26,26 +26,14 @@ func TestThresholds(t *testing.T) {
 	if got := cDef.autoThreshold(); got != 235000 {
 		t.Errorf("default autoThreshold = %d, want 235000", got)
 	}
-	if got := cDef.microThreshold(); got != 60000 {
-		t.Errorf("default microThreshold = %d, want 60000", got)
-	}
-	if got := cDef.microMinSavings(); got != 15000 {
-		t.Errorf("default microMinSavings = %d, want 15000", got)
-	}
 
-	// 1M 主力模型窗口下：AutoCompact 留白充足，MicroCompact 封顶 60K（滞回 15K）防账单膨胀
+	// 1M 主力模型窗口下：AutoCompact 留白充足
 	c1M := New(Config{ContextWindow: 1000000, MaxOutputTokens: 8000})
 	if got := c1M.effectiveWindow(); got != 992000 {
 		t.Errorf("1M effectiveWindow = %d, want 992000", got)
 	}
 	if got := c1M.autoThreshold(); got != 942000 {
 		t.Errorf("1M autoThreshold = %d, want 942000", got)
-	}
-	if got := c1M.microThreshold(); got != 60000 {
-		t.Errorf("1M microThreshold = %d, want 60000", got)
-	}
-	if got := c1M.microMinSavings(); got != 15000 {
-		t.Errorf("1M microMinSavings = %d, want 15000", got)
 	}
 }
 

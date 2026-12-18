@@ -33,7 +33,7 @@ type LLMConfig struct {
 
 // ContextConfig 上下文管理参数（[context]）。
 type ContextConfig struct {
-	MicroMode       string `toml:"micro_mode"`        // standard 或 capacity
+	MicroMode       string `toml:"micro_mode"`        // capacity
 	ContextWindow   int    `toml:"context_window"`    // env: FINALHALO_CONTEXT_WINDOW
 	MaxOutputTokens int    `toml:"max_output_tokens"` // env: FINALHALO_MAX_OUTPUT_TOKENS
 	KeepRecent      int    `toml:"keep_recent"`       // env: FINALHALO_KEEP_RECENT
@@ -140,8 +140,8 @@ func Load(explicitPath string) (Config, error) {
 
 	applyEnv(&cfg)
 	applyDefaults(&cfg)
-	if cfg.Context.MicroMode != "standard" && cfg.Context.MicroMode != "capacity" {
-		return Config{}, fmt.Errorf("context.micro_mode 仅支持 standard 或 capacity，收到 %q", cfg.Context.MicroMode)
+	if cfg.Context.MicroMode != "capacity" {
+		return Config{}, fmt.Errorf("context.micro_mode 仅支持 capacity，收到 %q", cfg.Context.MicroMode)
 	}
 	resolvePaths(&cfg)
 	return cfg, nil

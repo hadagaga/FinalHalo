@@ -114,7 +114,6 @@ func withAgent(path string, execute func(*agent.Agent, *store.Store) error) erro
 		ContextWindow:   cfg.Context.ContextWindow,
 		MaxOutputTokens: cfg.Context.MaxOutputTokens,
 		KeepRecent:      cfg.Context.KeepRecent,
-		CapacityOnly:    cfg.Context.MicroMode == "capacity",
 	})
 	a := agent.New(client, db, comp)
 	xc := cfg.Exploration

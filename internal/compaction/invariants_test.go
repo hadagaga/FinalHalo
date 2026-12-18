@@ -117,7 +117,7 @@ func TestInvariant2_ViewRecovery(t *testing.T) {
 		mHist = append(mHist, mkToolPair(fmt.Sprintf("m%d", i), "bash", strings.Repeat("M", 60000))...)
 	}
 	mHist = assignIDs(mHist)
-	cMicroOnly := New(Config{ContextWindow: 256000, MaxOutputTokens: 8000, KeepRecent: 2})
+	cMicroOnly := New(Config{ContextWindow: 175000, MaxOutputTokens: 8000, KeepRecent: 2})
 	prM := cMicroOnly.Pre(ctx, mHist, 0, 0)
 	if prM.MicroCleared == 0 || prM.Fired {
 		t.Fatalf("应仅触发 MicroCompact, got cleared=%d fired=%v", prM.MicroCleared, prM.Fired)
@@ -161,17 +161,17 @@ func TestInvariant3_StatConsistency(t *testing.T) {
 	}
 
 	// 2. fixedOverhead（system + tools）必须计入压缩判断
-	cMicro := New(Config{ContextWindow: 256000, MaxOutputTokens: 8000, KeepRecent: 2})
+	cMicro := New(Config{ContextWindow: 86000, MaxOutputTokens: 8000, KeepRecent: 2})
 	var boundaryMsgs []llm.Message
 	for i := 0; i < 8; i++ {
 		boundaryMsgs = append(boundaryMsgs, mkToolPair(fmt.Sprintf("f%d", i), "bash", strings.Repeat("F", 19000))...)
 	}
 	boundaryMsgs = assignIDs(boundaryMsgs)
 	if prNo := cMicro.Pre(ctx, boundaryMsgs, 0, 0); prNo.MicroCleared != 0 {
-		t.Fatalf("不计 overhead 时应在 60K 门槛以下, got cleared=%d", prNo.MicroCleared)
+		t.Fatalf("不计 overhead 时应在 容量触发点以下, got cleared=%d", prNo.MicroCleared)
 	}
 	if prWith := cMicro.Pre(ctx, boundaryMsgs, 0, 15000); prWith.MicroCleared == 0 {
-		t.Fatalf("计入 overhead=15000 后应跨过 60K 门槛触发 MicroCompact")
+		t.Fatalf("计入 overhead=15000 后应跨过 容量触发点触发 MicroCompact")
 	}
 }
 
@@ -207,7 +207,7 @@ func TestInvariant4_MessageIntegrity(t *testing.T) {
 
 	// 1. MicroCompact 不破坏配对、不清除 <=500B 短输出
 	cMicro := New(Config{ContextWindow: 100000, MaxOutputTokens: 1000, KeepRecent: 8})
-	mcOut, cleared, _ := cMicro.applyMicroCompact(ctx, msgs, localTokens(msgs), true)
+	mcOut, cleared, _ := cMicro.applyMicroCompact(ctx, msgs, localTokens(msgs))
 	if cleared == 0 {
 		t.Fatal("应清理早期的非短工具结果")
 	}

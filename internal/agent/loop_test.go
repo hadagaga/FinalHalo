@@ -322,7 +322,7 @@ func TestRunLoopWithPromptConfig(t *testing.T) {
 	}
 	// 检查实际请求中的默认入口、记录原则与主 Agent 调度说明。
 	for _, sys := range s.systems {
-		for _, want := range []string{"read_file", "write_file", "history", "需要交接或后续复用时", "[探索资源]"} {
+		for _, want := range []string{"skills-manager-cli", "read_file", "write_file", "history", "需要交接或后续复用时", "[探索资源]"} {
 			if strings.Count(sys, want) != 1 {
 				t.Fatalf("system 中 %q 应出现一次: %s", want, sys)
 			}
