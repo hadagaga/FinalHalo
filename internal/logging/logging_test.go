@@ -1,0 +1,151 @@
+package logging
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestInitWritesJSONLFileAndRespectsLevel(t *testing.T) {
+	t.Cleanup(func() {
+		_ = Close()
+		SetLogger(nil)
+	})
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "nested", "audit.log")
+	if err := Init(Config{Level: "warn", Format: "json", File: logPath}); err != nil {
+		t.Fatalf("Init 失败: %v", err)
+	}
+
+	L("agent").Info("should_be_filtered", "event", "filtered")
+	ctx := WithSession(context.Background(), 42, true)
+	FromContext(ctx, "tools").Warn("huge_output", "event", "tool.exec_done", "bytes", 30035)
+
+	if err := Close(); err != nil {
+		t.Fatalf("Close 失败: %v", err)
+	}
+	// 重复 Close 应安全无错
+	if err := Close(); err != nil {
+		t.Fatalf("重复 Close 不应报错: %v", err)
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("读取日志文件失败: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("期望 1 条 WARN JSONL 记录，实际 %d 条:\n%s", len(lines), string(raw))
+	}
+
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
+		t.Fatalf("JSONL 解析失败: %v", err)
+	}
+	if rec["component"] != "tools" || rec["event"] != "tool.exec_done" {
+		t.Fatalf("字段不符: %+v", rec)
+	}
+	if rec["session"] != float64(42) || rec["subagent"] != true {
+		t.Fatalf("上下文 session/subagent 丢失: %+v", rec)
+	}
+}
+
+func TestInitInvalidFileFallsBackGracefully(t *testing.T) {
+	t.Cleanup(func() {
+		_ = Close()
+		SetLogger(nil)
+	})
+
+	dir := t.TempDir()
+	// 把已有目录路径当作文件打开，触发失败降级分支
+	if err := Init(Config{Level: "info", Format: "text", File: dir}); err == nil {
+		t.Fatal("把目录作为日志文件路径时应返回错误")
+	}
+}
+
+func TestSetLoggerAndEnsureSession(t *testing.T) {
+	t.Cleanup(func() { SetLogger(nil) })
+
+	var buf bytes.Buffer
+	SetLogger(WriterLogger(&buf, "debug"))
+
+	EnsureSession(context.Background(), "llm", 99).Debug("req_start", "event", "llm.request_start")
+	out := buf.String()
+	if !strings.Contains(out, `"component":"llm"`) || !strings.Contains(out, `"session":99`) || !strings.Contains(out, `"event":"llm.request_start"`) {
+		t.Fatalf("EnsureSession 输出异常: %s", out)
+	}
+}
+
+func TestPreviewAndTextStats(t *testing.T) {
+	got := Preview("  你好\n世界\t测试超长截断  ", 6)
+	if got != "你好 世界..." {
+		t.Fatalf("Preview rune 截断异常: got %q", got)
+	}
+	if Preview("   \x1b[31m\n\t ", 10) != "[31m" {
+		t.Fatalf("Preview 控制符过滤异常: got %q", Preview("   \x1b[31m\n\t ", 10))
+	}
+
+	b, lines, maxL := TextStats("abc\n12345\nxy\n")
+	if b != 13 || lines != 3 || maxL != 5 {
+		t.Fatalf("TextStats 异常: bytes=%d lines=%d maxL=%d", b, lines, maxL)
+	}
+	b0, l0, m0 := TextStats("")
+	if b0 != 0 || l0 != 0 || m0 != 0 {
+		t.Fatalf("空串 TextStats 应全为 0: %d %d %d", b0, l0, m0)
+	}
+}
+
+func TestRedactAndSetRedactor(t *testing.T) {
+	t.Cleanup(func() { SetRedactor(nil) })
+
+	sk := "sk-proj_abcdefghijklmnopqrstuvwxyz123456"
+	bearer := "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig=="
+	envKV := "FINALHALO_API_KEY=secret_token_value OPENAI_API_KEY=sk-short API_KEY='quoted_secret'"
+
+	raw := "curl -H '" + bearer + "' && export " + envKV + " key=" + sk
+	got := Redact(raw)
+	for _, secret := range []string{sk, "sk-short", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "secret_token_value", "quoted_secret"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("默认脱敏后仍泄漏 %q: %s", secret, got)
+		}
+	}
+	if !strings.Contains(got, "FINALHALO_API_KEY=[REDACTED]") || !strings.Contains(got, "[REDACTED:api_key]") || !strings.Contains(got, "Bearer [REDACTED]") {
+		t.Fatalf("脱敏占位符缺失: %s", got)
+	}
+
+	// Preview 也经由统一 Redact 入口
+	prev := Preview("Authorization: "+bearer+" key="+sk, 120)
+	if strings.Contains(prev, sk) || strings.Contains(prev, "eyJhbGci") {
+		t.Fatalf("Preview 应同步脱敏: %s", prev)
+	}
+
+	// WriterLogger 对 string 与 error 属性均脱敏
+	var buf bytes.Buffer
+	l := WriterLogger(&buf, "info")
+	l.Warn("auth failed", "token", sk, "err", errors.New("bad header: "+bearer))
+	logOut := buf.String()
+	if strings.Contains(logOut, sk) || strings.Contains(logOut, "eyJhbGci") {
+		t.Fatalf("JSON 日志仍泄漏敏感信息: %s", logOut)
+	}
+	if !strings.Contains(logOut, "[REDACTED:api_key]") || !strings.Contains(logOut, "Bearer [REDACTED]") {
+		t.Fatalf("JSON 日志未应用脱敏占位符: %s", logOut)
+	}
+
+	// 验证 SetRedactor 可热替换且传 nil 可恢复默认
+	SetRedactor(RedactorFunc(func(s string) string {
+		return strings.ReplaceAll(s, "CUSTOM_SECRET", "[CUSTOM_MASK]")
+	}))
+	if out := Redact("x=CUSTOM_SECRET"); out != "x=[CUSTOM_MASK]" {
+		t.Fatalf("自定义 Redactor 未生效: %q", out)
+	}
+	SetRedactor(nil)
+	if out := Redact(sk); out != "[REDACTED:api_key]" {
+		t.Fatalf("SetRedactor(nil) 未恢复默认脱敏: %q", out)
+	}
+}

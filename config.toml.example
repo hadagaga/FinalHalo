@@ -1,0 +1,68 @@
+# FinalHalo 配置示例
+#
+# 复制为 config.toml（项目根，已 gitignore）或 ~/.finalhalo/config.toml。
+# 启动查找顺序：-config 参数 → $FINALHALO_CONFIG → ./config.toml → ~/.finalhalo/config.toml
+# 优先级：环境变量（FINALHALO_*） > 本配置文件 > 内置默认值
+
+# ==============================================================================
+# [llm] 模型连接与调用参数
+# ==============================================================================
+[llm]
+base_url = "https://api.openai.com/v1"   # OpenAI 兼容端点，env: FINALHALO_BASE_URL
+api_key  = "sk-..."                      # API 密钥，env: FINALHALO_API_KEY
+model    = "gpt-4o-mini"                 # 默认模型，env: FINALHALO_MODEL
+timeout  = 600                           # 单次请求超时（秒，默认 600），env: FINALHALO_LLM_TIMEOUT
+
+# ==============================================================================
+# [context] 上下文窗口与压缩策略
+# ==============================================================================
+[context]
+micro_mode        = "capacity"           # capacity 默认仅在容量紧张时折叠，standard 常规折叠，env: FINALHALO_MICRO_MODE
+context_window    = 256000               # 软上限 tokens（默认 256000，防超长注意力分散），env: FINALHALO_CONTEXT_WINDOW
+max_output_tokens = 8000                 # 模型最大输出预留（默认 8000），env: FINALHALO_MAX_OUTPUT_TOKENS
+keep_recent       = 8                    # AutoCompact 尾部强制保留条数（默认 8），env: FINALHALO_KEEP_RECENT
+
+# ==============================================================================
+# [paths] 数据、数据库与全局资源目录
+# ==============================================================================
+[paths]
+data_dir     = "data"                    # 会话工作区根目录（默认 data），env: FINALHALO_DATA_DIR
+memory_dir   = "memory"                  # 文档/记忆目录（doc/ 前缀，默认 memory），env: FINALHALO_MEMORY_DIR
+tool_dir     = "tool"                    # 自定义脚本目录（src/ 前缀，默认 tool），env: FINALHALO_TOOL_DIR
+skills_dir   = "skills"                  # 技能库目录（skill/ 前缀，默认 skills），env: FINALHALO_SKILLS_DIR
+db_file      = ""                        # SQLite 路径（空=data_dir/finalhalo.db），env: FINALHALO_DB
+
+# ==============================================================================
+# [tools] 内置基础工具运行限制
+# ==============================================================================
+[tools]
+max_tool_output = 30000                  # 单次工具输出字符上限（默认 30000），env: FINALHALO_MAX_TOOL_OUTPUT
+exec_timeout    = 120                    # bash/python3 单次执行超时秒数（默认 120），env: FINALHALO_EXEC_TIMEOUT
+max_read_lines  = 2000                   # read_file 单次最多读取行数（默认 2000），env: FINALHALO_MAX_READ_LINES
+
+# ==============================================================================
+# [subagent] 进程内异步子代理控制
+# ==============================================================================
+[subagent]
+max_concurrent      = 2                  # 最大并发子代理 goroutine 数（默认 2），env: FINALHALO_MAX_SUBAGENTS
+
+# ==============================================================================
+# [exploration] 资源预算与租约
+# ==============================================================================
+[exploration]
+# 长程任务可按费用和时间限制调大以下两项。
+root_tokens           = 10000000
+root_seconds          = 1800
+parent_token_reserve  = 2000000
+max_lease_seconds     = 900
+max_execs             = 16
+default_lease_tokens  = 2000000
+default_lease_seconds = 120
+
+# ==============================================================================
+# [log] 统一结构化审计日志（控制台 + JSONL 文件）
+# ==============================================================================
+[log]
+level  = "info"                          # 日志级别: debug / info / warn / error，env: FINALHALO_LOG_LEVEL
+format = "text"                          # 控制台输出格式: text / json，env: FINALHALO_LOG_FORMAT
+file   = ""                              # JSONL 审计文件路径（空=data_dir/finalhalo.log，"none"=仅控制台），env: FINALHALO_LOG_FILE

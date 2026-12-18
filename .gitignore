@@ -1,0 +1,24 @@
+# FinalHalo
+
+.DS_Store
+build/
+*.db
+.finalhalo/
+data/
+config.toml
+__pycache__/
+*.pyc
+experiments/
+/finalhalo
+/scripts/Dockerfile.*
+/scripts/*bench*.sh
+/scripts/*bench*.py
+/scripts/deploy-kali.sh
+
+# 本地文档目录（不入库）
+docs/
+
+# 本地环境变量与 AI 工具配置
+.env
+.claude/
+.workbuddy/
