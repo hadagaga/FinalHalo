@@ -24,6 +24,14 @@ type historyArgs struct {
 	CharOffset int `json:"char_offset"`
 }
 
+func writeToolPreview(line *strings.Builder, calls []llm.ToolCall, argLimit int) {
+	for _, tc := range calls {
+		if tc.Function.Name != "history" {
+			fmt.Fprintf(line, " %s(%s)", tc.Function.Name, logging.Preview(tc.Function.Arguments, argLimit))
+		}
+	}
+}
+
 func historyTool() llm.Tool {
 	num := map[string]any{"type": "integer", "minimum": 1}
 	return llm.Tool{Type: "function", Function: llm.ToolFunction{
@@ -69,11 +77,7 @@ func (a *Agent) history(ctx context.Context, sid int64, call llm.ToolCall, expan
 	for i, m := range page {
 		var line strings.Builder
 		fmt.Fprintf(&line, "#%d %s | %s %s | %s", m.ID, m.CreatedAt, m.Role, m.Name, logging.Preview(m.Content, 160))
-		for _, tc := range m.ToolCalls {
-			if tc.Function.Name != "history" {
-				fmt.Fprintf(&line, " %s(%s)", tc.Function.Name, logging.Preview(tc.Function.Arguments, 100))
-			}
-		}
+		writeToolPreview(&line, m.ToolCalls, 100)
 		if m.Truncated {
 			line.WriteString(" [truncated]")
 		}

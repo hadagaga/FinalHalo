@@ -85,9 +85,6 @@ func (a *contextAuditModal) renderContent() {
 		if msg.Truncated {
 			meta = append(meta, "truncated")
 		}
-		if msg.MicroCleared {
-			meta = append(meta, "micro_cleared")
-		}
 		meta = append(meta, fmt.Sprintf("content=%dB", len(msg.Content)))
 
 		hdr := styleSidebarTitle.Render(strings.Join(meta, " · "))

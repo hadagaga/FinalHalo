@@ -4,14 +4,20 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/ncruces/go-sqlite3"
+	_ "github.com/ncruces/go-sqlite3/driver"
+	_ "github.com/ncruces/go-sqlite3/vfs/adiantum"
 
 	"github.com/hadagaga/FinalHalo/internal/llm"
 	"github.com/hadagaga/FinalHalo/internal/logging"
@@ -19,40 +25,44 @@ import (
 
 // Store SQLite 存储句柄。
 type Store struct {
-	db *sql.DB
+	db       *sql.DB
+	personal bool
 }
 
-// Open 打开（必要时创建）数据库。传空则依次看环境变量 FINALHALO_DB、
-// 默认 data/finalhalo.db（FINALHALO_DATA_DIR 可覆盖根目录）。
+// Open 打开或创建由配置层指定的数据库。
 func Open(path string) (*Store, error) {
 	if path == "" {
-		path = os.Getenv("FINALHALO_DB")
-	}
-	if path == "" {
-		root := os.Getenv("FINALHALO_DATA_DIR")
-		if root == "" {
-			root = "data"
-		}
-		path = filepath.Join(root, "finalhalo.db")
+		return nil, errors.New("数据库路径不能为空")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	sep := "?"
-	if strings.Contains(path, "?") {
-		sep = "&"
+	uri, err := databaseURI(path, os.Getenv("FINALHALO_DB_KEY"))
+	if err != nil {
+		return nil, err
 	}
-	db, err := sql.Open("sqlite", path+sep+"_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)")
+	return openURI(uri, path, false)
+}
+
+func openURI(uri, path string, personal bool) (*Store, error) {
+	db, err := sql.Open("sqlite3", uri+"&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}
 	// 单连接串行写 + WAL/busy_timeout，消除进程内多协程与外部读查询的 SQLITE_BUSY。
 	db.SetMaxOpenConns(1)
+	if personal {
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&count); err != nil {
+			db.Close()
+			return nil, errors.New("个人数据库不可读，请检查解锁凭据、文件及权限")
+		}
+	}
 	if _, err := db.Exec(`PRAGMA journal_mode=WAL;`); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	s := &Store{db: db}
+	s := &Store{db: db, personal: personal}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		logging.L("store").Error("数据库迁移失败", "event", "store.error", "op", "migrate", "db_path", path, "err", err)
@@ -389,4 +399,85 @@ func (s *Store) HasSession(id int64) (bool, error) {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+func databaseURI(path, key string) (string, error) {
+	if path == ":memory:" {
+		return "file::memory:?mode=memory", nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	uri := (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}).String() + "?cache=private"
+	if key != "" {
+		if len(key) != 64 {
+			return "", errDBKey
+		}
+		if _, err := hex.DecodeString(key); err != nil {
+			return "", errDBKey
+		}
+		uri += "&vfs=adiantum&hexkey=" + key
+	}
+	return uri, nil
+}
+
+var errDBKey = errors.New("FINALHALO_DB_KEY 必须是 64 位十六进制字符串")
+
+// Export 通过 SQLite 快照导出明文，不执行迁移，也不覆盖已有文件。
+func Export(ctx context.Context, src, dst string) (err error) {
+	uri, err := databaseURI(src, os.Getenv("FINALHALO_DB_KEY"))
+	if err != nil {
+		return err
+	}
+	db, err := sqlite3.OpenFlags(uri, sqlite3.OPEN_READONLY|sqlite3.OPEN_URI)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetInterrupt(ctx)
+	// 检查和备份使用同一个读快照，禁止先导出再删除敏感表。
+	if err := db.Exec("BEGIN"); err != nil {
+		return err
+	}
+	defer db.Exec("ROLLBACK")
+	stmt, _, err := db.Prepare("SELECT 1 FROM sqlite_schema WHERE name COLLATE NOCASE IN ('settings','prompts')")
+	if err != nil {
+		return err
+	}
+	private := stmt.Step()
+	scanErr := stmt.Err()
+	stmt.Close()
+	if scanErr != nil {
+		return scanErr
+	}
+	if private {
+		return errors.New("个人数据库包含配置，禁止整库明文导出")
+	}
+	if err := db.Exec("SELECT 1 FROM messages LIMIT 1"); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(dst), ".finalhalo-export-*")
+	if err != nil {
+		return err
+	}
+	defer func() { err = cleanupExport(f.Name(), err) }()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	abs, err := filepath.Abs(f.Name())
+	if err != nil {
+		return err
+	}
+	if err := db.Backup("main", abs); err != nil {
+		return err
+	}
+	return os.Link(abs, dst)
+}
+
+func cleanupExport(path string, exportErr error) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(exportErr, fmt.Errorf("明文导出临时文件清理失败，请检查残留文件: %w", err))
+	}
+	return exportErr
 }

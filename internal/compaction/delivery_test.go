@@ -1,8 +1,8 @@
 package compaction
 
 import (
-	"github.com/hadagaga/FinalHalo/internal/llm"
 	"fmt"
+	"github.com/hadagaga/FinalHalo/internal/llm"
 	"reflect"
 	"strings"
 	"testing"
@@ -118,5 +118,22 @@ func TestCapacityOnly(t *testing.T) {
 			t.Fatal("urgent delivery", got.Err)
 		}
 		assertValidToolPairs(t, got.Msgs)
+	}
+}
+
+func TestLowYieldMicroFallback(t *testing.T) {
+	m := deliveryFixture(7, 300, "x")
+	m[2].Content = strings.Repeat("x", 9000)
+	c := New(Config{})
+	// Micro 足以暂时退回预测线以内，但回收量不足半轮。
+	oh := c.effectiveWindow() - c.maxTurnGrowth() + 1 - localTokens(m)
+	r := c.Pre(t.Context(), m, 0, oh)
+	if r.Err != nil || !r.Fired || r.MicroChanged || len(r.Added) != 1 || r.Added[0].TailStart() != m[7].ID {
+		t.Fatal("expected early Auto", r.Err, r.Fired, r.Added)
+	}
+	// 保留范围覆盖整个历史时没有可归档的组，应沿用 Micro。
+	r = New(Config{KeepRecent: 20}).Pre(t.Context(), m, 0, oh)
+	if r.Err != nil || r.Fired || !r.MicroChanged || !r.Msgs[2].MicroCleared || len(r.Added) != 0 {
+		t.Fatal("expected Micro fallback", r.Err, r.Fired, r.MicroChanged)
 	}
 }

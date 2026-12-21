@@ -147,7 +147,7 @@ func TestIT14_HTTPAndDBFailures(t *testing.T) {
 		if err := p.Invariant(); err != nil {
 			t.Fatal(err)
 		}
-		if _, e := p.Parent().AdmitLLM(); e == nil {
+		if _, e := p.Parent().AdmitRequest(context.Background()); e == nil {
 			t.Fatal("admission after root exit")
 		}
 		if tools.ActiveSubagentSlots() != 0 {

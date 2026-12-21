@@ -199,7 +199,7 @@ func TestTUISessionPicker(t *testing.T) {
 	}
 	m, _ = updateModel(m, SessionsLoadedMsg{
 		Sessions: []SessionInfo{
-			{ID: 5, Title: "渗透测试任务", Messages: 4, UpdatedAt: "2026-12-08 12:00:00"},
+			{ID: 5, Title: "日志排查任务", Messages: 4, UpdatedAt: "2026-12-08 12:00:00"},
 			{ID: 2, Title: "日常问答", Messages: 2, UpdatedAt: "2026-12-08 11:00:00"},
 		},
 	})
@@ -207,8 +207,8 @@ func TestTUISessionPicker(t *testing.T) {
 		t.Fatalf("应包含新建项+2个会话，got %d", got)
 	}
 
-	// 输入过滤词 "渗透"
-	for _, r := range "渗透" {
+	// 输入过滤词 "日志"
+	for _, r := range "日志" {
 		m, _ = updateModel(m, pressRune(r))
 	}
 	if got := len(m.picker.filteredItems()); got != 2 {
@@ -216,7 +216,7 @@ func TestTUISessionPicker(t *testing.T) {
 	}
 	// 视图可正常渲染
 	v := m.View()
-	if !strings.Contains(v.Content, "渗透测试任务") {
+	if !strings.Contains(v.Content, "日志排查任务") {
 		t.Fatalf("选择器视图应包含过滤后的会话")
 	}
 

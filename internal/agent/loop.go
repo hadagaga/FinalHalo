@@ -9,6 +9,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -95,7 +96,7 @@ type tokenAnchor struct {
 }
 
 func (a tokenAnchor) estimate(delta []llm.Message) int {
-	return a.promptTokens + compaction.EstimateTokens(delta)*4/3 + len(delta)*4
+	return a.promptTokens + compaction.EstimateRequestTokens(delta)
 }
 
 type sessionState struct {
@@ -106,9 +107,10 @@ type sessionState struct {
 // Agent 一个绑定了 LLM 客户端、存储与压缩器的 Agent。
 // 按 sessionID 串行加锁，避免同会话并发竞争。
 type Agent struct {
-	llm   *llm.Client
-	store *store.Store
-	comp  *compaction.Compactor
+	prompts prompt.Overrides
+	llm     *llm.Client
+	store   *store.Store
+	comp    *compaction.Compactor
 
 	mu       sync.Mutex
 	sessions map[int64]*sessionState
@@ -156,8 +158,6 @@ func (a *Agent) exploration() Exploration {
 	defer a.mu.Unlock()
 	return a.explore
 }
-
-const dynamicPromptLine = "\n[探索资源]\n简单问题直接执行，复杂问题可授权子Agent并行探索。需要当前余额时用 agent(op=budget)，子执行状态及租约版本用 agent(op=status)。子Agent等待续租时可追加授权继续，租约耗尽不代表路线失败。主Agent额度耗尽将直接停止。\n"
 
 // New 创建 Agent。comp 为 nil 时不做上下文压缩。
 func New(c *llm.Client, s *store.Store, comp *compaction.Compactor) *Agent {
@@ -265,15 +265,40 @@ func toolDefs(enabled, isSubagent bool) []llm.Tool {
 	return tools.DefinitionsFor(isSubagent)
 }
 
-// systemPrompt 附加当前角色适用的调度或能力说明。
-func systemPrompt(base string, withTools, isSubagent bool) string {
-	if !withTools {
-		return base
+// LoadPrompts 仅在启动时调用，主子会话共用同一份只读快照。
+func (a *Agent) LoadPrompts() error {
+	o, err := a.store.PromptOverrides()
+	if err == nil {
+		a.prompts = o
 	}
-	if isSubagent {
-		return strings.TrimSpace(base) + "\n当前处于子代理会话，嵌套委派已禁用。可用 agent(op=budget) 查询自身租约。"
+	return err
+}
+
+// MergePrompts 将外部覆盖合并到当前只读提示词快照（仅非空项生效，不写回数据库）。
+func (a *Agent) MergePrompts(o prompt.Overrides) {
+	if len(o) == 0 {
+		return
 	}
-	return strings.TrimSpace(base) + dynamicPromptLine
+	merged := make(prompt.Overrides, len(a.prompts)+len(o))
+	for k, v := range a.prompts {
+		merged[k] = v
+	}
+	for k, v := range o {
+		if text := strings.TrimSpace(v); text != "" {
+			merged[k] = text
+		}
+	}
+	a.prompts = merged
+}
+
+func (a *Agent) systemPrompt(p prompt.Profile, isSubagent bool) string {
+	if isSubagent && p.ToolCall {
+		return a.prompts.Text("subagent")
+	}
+	if p.Once {
+		return p.Prompt
+	}
+	return a.prompts.Text(prompt.DefaultName)
 }
 
 // execCalls 执行一批工具调用，返回对应的 tool 结果消息。
@@ -346,6 +371,27 @@ func emitError(cb Callbacks, err error) {
 	if cb.OnError != nil {
 		cb.OnError(err)
 	}
+}
+
+// finishHandoff bypasses ordinary tools, compaction and retries. RunSubagent
+// falls back to the last persisted result if no valid handoff is available.
+func (a *Agent) finishHandoff(ctx context.Context, sid int64, working []llm.Message, snap budget.Snapshot) (string, error) {
+	req := append(working, llm.Message{Role: llm.RoleUser, Name: "handoff", Content: "结束当前任务。仅交接已验证成果、证据与产物位置、未覆盖范围。简短思考，直接输出交接正文。不要调用工具。"})
+	input := compaction.EstimateRequestTokens(req)
+	limit := min(int64(4096), snap.TokenRemaining-int64(input))
+	if limit <= 0 || (a.comp != nil && !a.comp.Fits(req, 4*len(req))) {
+		return "", budget.ErrCanceled
+	}
+	stop, cancel := context.WithDeadline(ctx, snap.LeaseUntil)
+	defer cancel()
+	reply, _, err := a.llm.ChatMax(budget.WithHandoff(stop), req, nil, int(limit))
+	if err != nil || stop.Err() != nil || len(reply.ToolCalls) > 0 || strings.TrimSpace(reply.Content) == "" {
+		return "", errors.Join(budget.ErrCanceled, err, stop.Err())
+	}
+	if err := a.store.SaveMessage(sid, reply); err != nil {
+		return reply.Content, errors.Join(budget.ErrCanceled, err)
+	}
+	return reply.Content, budget.ErrCanceled
 }
 
 // --- Run：AgentLoop ---
@@ -438,7 +484,7 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 	// working 是发给模型的视图（system + 最后 boundary 之后的 API 视图），
 	// 随循环增长；完整历史只存在于 store。
 	isSub := tools.IsSubagent(ctx)
-	sysMsg := llm.Message{Role: llm.RoleSystem, Content: systemPrompt(p.Prompt, p.ToolCall, isSub)}
+	sysMsg := llm.Message{Role: llm.RoleSystem, Content: a.systemPrompt(p, isSub)}
 	defs := toolDefs(p.ToolCall, isSub)
 	if p.ToolCall && !p.Once {
 		defs = append(defs, historyTool())
@@ -467,6 +513,21 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 		"fixed_overhead_tok", overhead,
 	)
 
+	ctx, jobs := tools.WithJobs(ctx)
+	exitNotified := false
+	defer func() {
+		jobs.Close()
+		// A final reply or cancellation can race completion after the last drain.
+		if events := jobs.Drain(); len(events) > 0 {
+			runErr = errors.Join(runErr, a.store.SaveMessages(sessionID, events))
+		}
+	}()
+	const budgetSummaryCooldown = 10
+	budgetMilestones := []float64{0.75, 0.50, 0.25}
+	nextMilestone := 0
+	lastSummaryIter := -budgetSummaryCooldown - 1
+
+	ex := budget.FromContext(ctx)
 	reactiveCount := 0
 	for i := 0; pool != nil || i < maxUnbudgetedIterations; i++ {
 		if pool != nil && !isSub {
@@ -482,7 +543,7 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 			"anchor_prompt_tok", anchor.promptTokens,
 			"anchor_msg_count", anchor.msgCount,
 		)
-		if ex := budget.FromContext(ctx); ex != nil {
+		if ex != nil {
 			// 安全边界：子执行额度/租约耗尽 → 同一 Run 内 budget_wait（不新增 user 消息、不重置循环）。
 			if gerr := ex.Gate(ctx); gerr != nil {
 				log.Warn("预算边界终止", "event", "run.budget_stop", "iter", i+1, "err", gerr)
@@ -490,25 +551,80 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 				return "", gerr
 			}
 		}
-		var autoFired bool
+		if events := jobs.Drain(); len(events) > 0 {
+			if err := a.store.SaveMessages(sessionID, events); err != nil {
+				emitError(cb, err)
+				return "", err
+			}
+			working = append(working, events...)
+		}
+		if isSub && ex != nil {
+			if snap := ex.Snapshot(); snap.Graceful {
+				return a.finishHandoff(ctx, sessionID, working, snap)
+			}
+		}
+		var pre compactOutcome
 		var err error
-		working, autoFired, err = a.preCompact(ctx, comp, sessionID, working, overhead, &anchor, cb)
+		working, pre, err = a.preCompact(ctx, comp, sessionID, working, overhead, &anchor, cb)
 		if err != nil {
 			log.Error("前置压缩失败", "event", "run.persist_error", "iter", i+1, "phase", "pre_compact", "err", err)
 			emitError(cb, err)
 			return "", err
 		}
 
+		if pre.summarySaved {
+			lastSummaryIter = i
+		}
+		if ex != nil && nextMilestone < len(budgetMilestones) {
+			ratio := ex.RemainingRatio()
+			if ratio <= budgetMilestones[nextMilestone] {
+				if i-lastSummaryIter <= budgetSummaryCooldown {
+					// 10 轮以内已保存带预算快照的摘要，消费已跨里程碑并跳过。
+					for nextMilestone < len(budgetMilestones) && ratio <= budgetMilestones[nextMilestone] {
+						nextMilestone++
+					}
+				} else if i > 0 && len(working) > 0 && working[len(working)-1].Role == llm.RoleTool {
+					crossed := 0.0
+					for nextMilestone < len(budgetMilestones) && ratio <= budgetMilestones[nextMilestone] {
+						crossed = budgetMilestones[nextMilestone]
+						nextMilestone++
+					}
+					working = append(working, llm.Message{
+						Role:    llm.RoleUser,
+						Name:    "budget-notice",
+						Content: a.formatBudgetNotice(ex.PromptSnapshot()),
+					})
+					log.Info("触发预算水位提示",
+						"event", "budget.notice",
+						"iter", i+1,
+						"milestone", crossed,
+						"remaining_ratio", ratio,
+					)
+				}
+			}
+		}
+
 		var reply llm.Message
 		var ptok int
-		var reactiveFired bool
-		allowReactive := !autoFired && reactiveCount < maxReactivePerRun
+		var reactive compactOutcome
+		allowReactive := !pre.fired && reactiveCount < maxReactivePerRun
 		llmT0 := time.Now()
-		reply, ptok, working, reactiveFired, err = a.chat(ctx, comp, sessionID, working, defs, allowReactive, &anchor, overhead, cb)
-		if reactiveFired {
+		chatCB := cb
+		checkExit := !isSub && !exitNotified && jobs.Pending() > 0
+		if checkExit {
+			chatCB.OnDelta = nil
+		} // provisional final answers must not reach the UI
+		reply, ptok, working, reactive, err = a.chat(ctx, comp, sessionID, working, defs, allowReactive, &anchor, overhead, chatCB)
+		if checkExit && err == nil && len(reply.ToolCalls) > 0 && cb.OnDelta != nil && reply.Content != "" {
+			cb.OnDelta(reply.Content)
+		}
+		if reactive.fired {
 			reactiveCount++
 		}
-		if err != nil && budget.FromContext(ctx) != nil && budget.FromContext(ctx).Kind == "child" && errors.Is(err, budget.ErrNeedWait) {
+		if reactive.summarySaved {
+			lastSummaryIter = i
+		}
+		if err != nil && ex != nil && ex.Kind == "child" && errors.Is(err, budget.ErrNeedWait) {
 			// Auto/Reactive 用掉最后额度：回到边界等待；已保存的压缩结果保留（working 已更新）。
 			log.Info("请求前额度耗尽，回到边界等待", "event", "run.budget_rewait", "iter", i+1)
 			continue
@@ -541,7 +657,7 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 			"prompt_tokens", ptok,
 			"content_bytes", len(reply.Content),
 			"tool_calls", len(reply.ToolCalls),
-			"reactive_fired", reactiveFired,
+			"reactive_fired", reactive.fired,
 			"duration_ms", time.Since(llmT0).Milliseconds(),
 		)
 		if len(reply.ToolCalls) == 0 && strings.TrimSpace(reply.Content) == "" {
@@ -555,9 +671,17 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 		if ptok > 0 {
 			anchor = tokenAnchor{promptTokens: ptok, msgCount: len(working) - 1}
 		}
+		if isSub && ex != nil {
+			ex.RecordWorkContext(ptok, a.comp.ContextWindow())
+		}
 		emitMetrics(cb, pool, ptok, a.comp.ContextWindow())
 
 		if len(reply.ToolCalls) == 0 {
+			if checkExit {
+				exitNotified = true
+				working = append(working, llm.Message{Role: llm.RoleUser, Name: "bash-event", Pending: true, Content: fmt.Sprintf("[系统通知] 尚有 %d 个后台命令的结果未送达，结束本轮将取消仍在运行的命令。", jobs.Pending())})
+				continue
+			}
 			if err := a.store.SaveMessage(sessionID, reply); err != nil {
 				log.Error("保存助手最终回复失败", "event", "run.persist_error", "iter", i+1, "phase", "final_reply", "err", err)
 				emitError(cb, err)
@@ -670,7 +794,7 @@ func (a *Agent) RunOnce(ctx context.Context, userText, promptName string, cb Cal
 
 	isSub := tools.IsSubagent(ctx)
 	msgs := []llm.Message{
-		{Role: llm.RoleSystem, Content: systemPrompt(p.Prompt, p.ToolCall, isSub)},
+		{Role: llm.RoleSystem, Content: a.systemPrompt(p, isSub)},
 		{Role: llm.RoleUser, Content: userText},
 	}
 	reply, _, err := a.llm.ChatStream(ctx, msgs, toolDefs(p.ToolCall, isSub), cb.OnDelta)
@@ -718,7 +842,7 @@ func formatSubagentEvents(events []tools.SubagentEvent) string {
 }
 
 func fixedOverhead(sysMsg llm.Message, defs []llm.Tool) int {
-	tok := compaction.EstimateTokens([]llm.Message{sysMsg})*4/3 + 4
+	tok := compaction.EstimateRequestTokens([]llm.Message{sysMsg})
 	for _, d := range defs {
 		b := len(d.Function.Name) + len(d.Function.Description)
 		if len(d.Function.Parameters) > 0 {
@@ -731,9 +855,14 @@ func fixedOverhead(sysMsg llm.Message, defs []llm.Tool) int {
 	return tok
 }
 
-func (a *Agent) preCompact(ctx context.Context, comp *compaction.Compactor, sessionID int64, working []llm.Message, overhead int, anchor *tokenAnchor, cb Callbacks) ([]llm.Message, bool, error) {
+// 归档或重试可以不带摘要。只有本轮成功保存边界及紧邻摘要才启动预算提醒冷却。
+type compactOutcome struct {
+	fired, summarySaved bool
+}
+
+func (a *Agent) preCompact(ctx context.Context, comp *compaction.Compactor, sessionID int64, working []llm.Message, overhead int, anchor *tokenAnchor, cb Callbacks) ([]llm.Message, compactOutcome, error) {
 	if comp == nil {
-		return working, false, nil
+		return working, compactOutcome{}, nil
 	}
 	system := working[0]
 	apiView := working[1:]
@@ -746,17 +875,21 @@ func (a *Agent) preCompact(ctx context.Context, comp *compaction.Compactor, sess
 
 	pr := comp.Pre(ctx, apiView, inputTok, overhead)
 	if pr.Err != nil {
-		return working, false, pr.Err
+		return working, compactOutcome{}, pr.Err
 	}
 	if len(pr.Added) == 0 && !pr.MicroChanged {
-		return working, false, nil
+		return working, compactOutcome{}, nil
 	}
-	if err := a.saveCompaction(ctx, sessionID, working[1:], &pr, overhead, "auto", cb); err != nil {
-		return working, false, err
+	if err := a.saveCompaction(ctx, sessionID, working, &pr, overhead, "auto", cb); err != nil {
+		return working, compactOutcome{}, err
 	}
 
 	*anchor = tokenAnchor{}
-	return append([]llm.Message{system}, pr.Msgs...), pr.Fired, nil
+	return append([]llm.Message{system}, pr.Msgs...), compactOutcome{fired: pr.Fired, summarySaved: len(pr.Added) > 1}, nil
+}
+
+func (a *Agent) formatBudgetNotice(snapshot string) string {
+	return strings.TrimRight(snapshot, "\n") + "\n" + a.prompts.Text("notice")
 }
 
 func imageHeader(images []llm.ImagePart) string {
@@ -775,7 +908,7 @@ func dropRejectedImage(view []llm.Message, err error) bool {
 	if i < 0 {
 		// 无定位信息时，只允许降级尚未送达的最新工具组。
 		i = len(view) - 1
-		for i >= 0 && view[i].Name == "subagent-event" {
+		for i >= 0 && (view[i].Name == "subagent-event" || view[i].Name == "budget-notice") {
 			i--
 		}
 		k := i - 1
@@ -807,7 +940,7 @@ func dropRejectedImage(view []llm.Message, err error) bool {
 	return true
 }
 
-func (a *Agent) chat(ctx context.Context, comp *compaction.Compactor, sessionID int64, working []llm.Message, defs []llm.Tool, allowReactive bool, anchor *tokenAnchor, overhead int, cb Callbacks) (llm.Message, int, []llm.Message, bool, error) {
+func (a *Agent) chat(ctx context.Context, comp *compaction.Compactor, sessionID int64, working []llm.Message, defs []llm.Tool, allowReactive bool, anchor *tokenAnchor, overhead int, cb Callbacks) (llm.Message, int, []llm.Message, compactOutcome, error) {
 	recovered := false
 	send := func(view []llm.Message) (llm.Message, int, error) {
 		reply, ptok, err := a.llm.ChatStream(ctx, view, defs, cb.OnDelta)
@@ -820,33 +953,53 @@ func (a *Agent) chat(ctx context.Context, comp *compaction.Compactor, sessionID 
 	}
 	reply, ptok, err := send(working)
 	if err == nil || comp == nil || !allowReactive || !compaction.IsOverflow(err) {
-		return reply, ptok, working, false, err
+		return reply, ptok, working, compactOutcome{}, err
 	}
 	// Reactive：先 MicroCompact 减容再强制一次 AutoCompact，并将新视图写回 working。
 	pr := comp.Reactive(ctx, working[1:], overhead)
 	if pr.Err != nil {
-		return reply, ptok, working, true, pr.Err
+		return reply, ptok, working, compactOutcome{fired: true}, pr.Err
 	}
 	if !pr.Fired && !pr.MicroChanged {
-		return reply, ptok, working, false, err
+		return reply, ptok, working, compactOutcome{}, err
 	}
-	if err := a.saveCompaction(ctx, sessionID, working[1:], &pr, overhead, "reactive", cb); err != nil {
-		return reply, ptok, working, true, err
+	if err := a.saveCompaction(ctx, sessionID, working, &pr, overhead, "reactive", cb); err != nil {
+		return reply, ptok, working, compactOutcome{fired: true}, err
 	}
 	retryView := append([]llm.Message{working[0]}, pr.Msgs...)
 	*anchor = tokenAnchor{}
 	rReply, rPtok, rErr := send(retryView)
-	return rReply, rPtok, retryView, true, rErr
+	return rReply, rPtok, retryView, compactOutcome{fired: true, summarySaved: len(pr.Added) > 1}, rErr
 }
 
-func (a *Agent) saveCompaction(ctx context.Context, sessionID int64, before []llm.Message, pr *compaction.PreResult, overhead int, trigger string, cb Callbacks) error {
+func (a *Agent) saveCompaction(ctx context.Context, sessionID int64, working []llm.Message, pr *compaction.PreResult, overhead int, trigger string, cb Callbacks) error {
 	if len(pr.Added) == 0 {
 		return nil
 	}
-	if note := a.archiveSummary(ctx, sessionID, before, pr.Added[0].TailStart()); note != "" {
+	before := working
+	if len(working) > 0 && working[0].Role == llm.RoleSystem {
+		before = working[1:]
+	}
+	end := pr.Added[0].TailStart()
+	ctx = logging.WithSummaryAttempt(ctx, rand.Text())
+	audit := newSummaryAudit()
+	defer audit.log(ctx, sessionID, end, trigger, overhead, time.Now())
+
+	var note string
+	if ctx.Err() != nil {
+		audit.reason = "parent_canceled"
+	} else {
+		note = a.archiveSummary(ctx, sessionID, before, end, audit)
+	}
+	if note != "" {
 		candidate := pr.WithSummary(note)
-		if compaction.EstimateTokens(candidate.Msgs) < compaction.EstimateTokens(before) &&
-			a.comp.Fits(candidate.Msgs, overhead) {
+		audit.adopted = false
+		if compaction.EstimateTokens(candidate.Msgs) >= compaction.EstimateTokens(before) {
+			audit.reject = "not_smaller"
+		} else if !a.comp.Fits(candidate.Msgs, overhead) {
+			audit.reject = "capacity"
+		} else {
+			audit.adopted = true
 			*pr = candidate
 		}
 	}
@@ -854,8 +1007,10 @@ func (a *Agent) saveCompaction(ctx context.Context, sessionID int64, before []ll
 		return err
 	}
 	if err := a.store.SaveMessages(sessionID, pr.Added); err != nil {
+		audit.save = "failed"
 		return fmt.Errorf("保存上下文边界失败: %w", err)
 	}
+	audit.save = "saved"
 	if cb.OnCompact != nil {
 		cb.OnCompact(trigger, pr.Summarized)
 	}

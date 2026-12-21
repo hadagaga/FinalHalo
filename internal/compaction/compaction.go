@@ -128,6 +128,11 @@ func EstimateTokens(msgs []llm.Message) int {
 	return messageSize(msgs, weightedBytes) / 4
 }
 
+// EstimateRequestTokens 在正文估算上计入安全余量和每条消息的固定开销。
+func EstimateRequestTokens(msgs []llm.Message) int {
+	return localTokens(msgs) + 4*len(msgs)
+}
+
 func messageSize(msgs []llm.Message, size func(string) int) int {
 	units := 0
 	for _, m := range msgs {
@@ -205,12 +210,27 @@ func (c *Compactor) compact(ctx context.Context, msgs []llm.Message, inputTokens
 	}
 	work, cleared, after := c.applyMicroCompact(ctx, msgs, before)
 	microChanged := after < before
+	logAuto := func(r PreResult, tokens int) {
+		log.Info("归档旧交互", "event", "compact.auto_done", "trigger", trigger, "archived", r.Summarized, "tail_start_id", r.Added[0].TailStart(), "tokens_after", tokens)
+	}
 	if microChanged && !reactive {
-		tok = max(after+overhead, inputTokens-max(0, before-after))
+		// 高水位下仅回收不到半轮时，优先归档原视图。无法容纳时保留 Micro 结果继续判断。
+		growth := c.maxTurnGrowth()
+		safeTarget := (c.effectiveWindow() - growth) * 85 / 100
+		if urgent && safeTarget > 0 && before-after < growth/2 && after+overhead > safeTarget {
+			if trial, size := c.autoCompact(msgs, overhead, before); trial.Fired && c.Fits(trial.Msgs, overhead) {
+				logAuto(trial, size)
+				return trial
+			}
+		}
+		tok = max(after+overhead, inputTokens-(before-after))
 	}
 	result := PreResult{Msgs: work}
 	if after+overhead > c.effectiveWindow() || reactive || tok >= c.autoThreshold() || c.predictiveOver(tok) {
-		result, after = c.autoCompact(ctx, work, overhead, after, trigger)
+		result, after = c.autoCompact(work, overhead, after)
+		if result.Fired {
+			logAuto(result, after)
+		}
 	}
 	// 容量不足时只把本轮尚未送达的整组降为有 ID 的预览，原文仍在数据库。
 	if after+overhead > c.effectiveWindow() || (reactive && !result.Fired && after >= before) {
@@ -268,7 +288,8 @@ func (c *Compactor) workingBounds(msgs []llm.Message) (start, tailStart int) {
 	if start < len(msgs) && isSummary(msgs[start]) {
 		start++
 	}
-	tailStart = lastNNonMarkerStart(msgs[start:], c.cfg.KeepRecent) + start
+	// 最后一个归档边界之后的消息都计入保留条数。
+	tailStart = max(start, len(msgs)-max(0, c.cfg.KeepRecent))
 	tailStart = c.safeCut(msgs, start, tailStart)
 	for i, m := range msgs[:tailStart] {
 		if m.Pending {
@@ -314,17 +335,6 @@ func LastBoundaryIndex(msgs []llm.Message) int {
 		}
 	}
 	return -1
-}
-
-func lastNNonMarkerStart(msgs []llm.Message, keep int) int {
-	count, i := 0, len(msgs)
-	for i > 0 && count < keep {
-		i--
-		if !IsBoundary(msgs[i]) {
-			count++
-		}
-	}
-	return i
 }
 
 // --- MicroCompact ---
@@ -461,7 +471,7 @@ func (c *Compactor) applyMicroCompact(ctx context.Context, msgs []llm.Message, b
 	return out, n, after
 }
 
-func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, overhead, before int, trigger string) (PreResult, int) {
+func (c *Compactor) autoCompact(msgs []llm.Message, overhead, before int) (PreResult, int) {
 	start, cut := c.workingBounds(msgs)
 	// 先保留 KeepRecent。真正装不下时才按整组继续释放，不能吞掉本轮待送达批次。
 	if before+overhead > c.effectiveWindow() {
@@ -511,7 +521,8 @@ func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, overhea
 		marker, cut, i = next, end, end
 	}
 	if msgs[cut].ID != tail {
-		out = project(msgs, msgs[cut].ID, "")
+		tail = msgs[cut].ID
+		out = project(msgs, tail, "")
 	}
 	after := localFromUnits(units)
 	n := 0
@@ -526,7 +537,6 @@ func (c *Compactor) autoCompact(ctx context.Context, msgs []llm.Message, overhea
 	if after >= before {
 		return PreResult{Msgs: msgs}, before
 	}
-	logging.FromContext(ctx, "compaction").Info("归档旧交互", "event", "compact.auto_done", "trigger", trigger, "archived", n, "tail_start_id", tail, "tokens_after", after)
 	return PreResult{Msgs: out, Added: []llm.Message{marker}, Summarized: n, Fired: true}, after
 }
 

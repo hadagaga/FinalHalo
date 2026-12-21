@@ -121,7 +121,17 @@ func (o *processOutput) finish() Result {
 	if o.incomplete {
 		status = "不完整"
 	}
-	marker := fmt.Sprintf("\n[字符已截断，归档%s %s]\n", status, o.ref)
+	hint := "read_file 分页读全文，history 仅有预览"
+	if o.incomplete {
+		hint = "read_file 仅可读已保存部分，history 仅有预览"
+	}
+	marker := fmt.Sprintf("\n[字符已截断，归档%s %s][%s]\n", status, o.ref, hint)
+	if utf8.RuneCountInString(marker)+2 > o.limit {
+		marker = fmt.Sprintf("\n[字符已截断，归档%s %s]\n", status, o.ref)
+	}
+	if o.ref == "" {
+		marker = "\n[字符已截断，归档不完整，未生成文件，history 仅有预览]\n"
+	}
 	if utf8.RuneCountInString(marker) > o.limit {
 		return Result{Output: marker, Truncated: true, rawBytes: o.size}
 	}

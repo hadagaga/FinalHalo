@@ -518,3 +518,13 @@ func TestReplaceTextPreservesTarget(t *testing.T) {
 		t.Fatal(err, string(b))
 	}
 }
+
+func TestExecPrivateEnv(t *testing.T) {
+	for _, k := range []string{"FINALHALO_DB", "FINALHALO_LOG_FILE", "FINALHALO_DB_KEY", "FINALHALO_API_KEY", "OPENAI_API_KEY"} {
+		t.Setenv(k, "private-value")
+	}
+	r := Execute(context.Background(), 0, Bash, `{"command":"echo x$FINALHALO_DB$FINALHALO_LOG_FILE$FINALHALO_DB_KEY$FINALHALO_API_KEY$OPENAI_API_KEY!"}`)
+	if r.Error != "" || !strings.Contains(r.Output, "x!") {
+		t.Fatalf("%+v", r)
+	}
+}

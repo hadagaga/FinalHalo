@@ -189,6 +189,9 @@ func TestArchiveCreationFailureDoesNotStopProcess(t *testing.T) {
 }
 
 func TestCaptureIncludesMarkerInBudget(t *testing.T) {
+	if got := capture(strings.Repeat("a中", 24), 20); !strings.Contains(got, "\n[字符已截断]\n") || utf8.RuneCountInString(got) != 20 {
+		t.Fatal(got)
+	}
 	for _, limit := range []int{1, 7, 100, 101} {
 		got := capture(strings.Repeat("中", limit+1), limit)
 		if utf8.RuneCountInString(got) != limit || capture(got, limit) != got {

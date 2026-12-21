@@ -9,7 +9,7 @@ import (
 func clearConfigEnv(t *testing.T) {
 	t.Helper()
 	keys := []string{
-		"FINALHALO_CONFIG", "FINALHALO_MICRO_MODE",
+		"FINALHALO_CONFIG",
 		"FINALHALO_BASE_URL", "FINALHALO_API_KEY", "FINALHALO_MODEL", "FINALHALO_LLM_TIMEOUT",
 		"FINALHALO_CONTEXT_WINDOW", "FINALHALO_MAX_OUTPUT_TOKENS", "FINALHALO_KEEP_RECENT",
 		"FINALHALO_DATA_DIR", "FINALHALO_MEMORY_DIR", "FINALHALO_TOOL_DIR", "FINALHALO_SKILLS_DIR",
@@ -17,7 +17,7 @@ func clearConfigEnv(t *testing.T) {
 		"FINALHALO_MAX_TOOL_OUTPUT", "FINALHALO_EXEC_TIMEOUT", "FINALHALO_MAX_READ_LINES",
 		"FINALHALO_MAX_SUBAGENTS",
 		"FINALHALO_ROOT_TOKENS", "FINALHALO_ROOT_SECONDS", "FINALHALO_PARENT_TOKEN_RESERVE", "FINALHALO_DEFAULT_LEASE_TOKENS", "FINALHALO_DEFAULT_LEASE_SECONDS",
-		"FINALHALO_LOG_LEVEL", "FINALHALO_LOG_FORMAT", "FINALHALO_LOG_FILE",
+		"FINALHALO_LOG_LEVEL", "FINALHALO_LOG_FILE",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
@@ -133,7 +133,7 @@ func TestDefaultsWithoutFile(t *testing.T) {
 	if c.Subagent.MaxConcurrent != 2 {
 		t.Fatalf("[subagent] 默认值异常: %+v", c.Subagent)
 	}
-	if c.Log.Level != "info" || c.Log.Format != "text" || filepath.Base(c.Log.File) != "finalhalo.log" || filepath.Dir(c.Log.File) != c.Paths.DataDir {
+	if c.Log.Level != "info" || filepath.Base(c.Log.File) != "finalhalo.log" || filepath.Dir(c.Log.File) != c.Paths.DataDir {
 		t.Fatalf("[log] 默认值异常: %+v", c.Log)
 	}
 }
@@ -145,7 +145,6 @@ func TestLogConfigAndDisableFile(t *testing.T) {
 	if err := os.WriteFile(tomlPath, []byte(`
 [log]
 level  = "debug"
-format = "json"
 file   = "logs/audit.jsonl"
 `), 0o644); err != nil {
 		t.Fatal(err)
@@ -156,7 +155,7 @@ file   = "logs/audit.jsonl"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Log.Level != "debug" || c.Log.Format != "json" || !filepath.IsAbs(c.Log.File) || filepath.Base(c.Log.File) != "audit.jsonl" {
+	if c.Log.Level != "debug" || !filepath.IsAbs(c.Log.File) || filepath.Base(c.Log.File) != "audit.jsonl" {
 		t.Fatalf("[log] 文件配置异常: %+v", c.Log)
 	}
 
@@ -188,37 +187,5 @@ func TestBrokenTOMLReturnsError(t *testing.T) {
 	// 显式指定不存在的文件也应报错
 	if _, err := Load(filepath.Join(dir, "missing.toml")); err == nil {
 		t.Fatal("显式指定不存在的配置文件必须返回错误")
-	}
-}
-
-func TestMicroMode(t *testing.T) {
-	clearConfigEnv(t)
-	path := filepath.Join(t.TempDir(), "config.toml")
-	for _, mode := range []string{"", "standard", "capacity", "invalid"} {
-		text := "[context]\n"
-		if mode != "" {
-			text += "micro_mode = \"" + mode + "\"\n"
-		}
-		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
-			t.Fatal(err)
-		}
-		cfg, err := Load(path)
-		if mode == "invalid" || mode == "standard" {
-			if err == nil {
-				t.Fatal("invalid mode accepted")
-			}
-			continue
-		}
-		want := mode
-		if want == "" {
-			want = "capacity"
-		}
-		if err != nil || cfg.Context.MicroMode != want {
-			t.Fatal(mode, err, cfg.Context.MicroMode)
-		}
-	}
-	t.Setenv("FINALHALO_MICRO_MODE", "capacity")
-	if cfg, err := Load(path); err != nil || cfg.Context.MicroMode != "capacity" {
-		t.Fatal("env override", err)
 	}
 }

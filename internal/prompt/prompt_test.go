@@ -1,6 +1,8 @@
 package prompt
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -18,12 +20,56 @@ func TestBuiltins(t *testing.T) {
 	if d.Once || !d.ToolCall || d.Prompt == "" {
 		t.Fatalf("default 配置异常: %+v", d)
 	}
-	for _, want := range []string{"skills-manager-cli", "read_file", "write_file", "python3", "bash", "当前会话工作目录", "history", "需要交接或后续复用时"} {
+	for _, want := range []string{"skills-manager-cli", "agent(op=spawn)", "python3", "bash", "当前会话工作目录", "history", "需要交接或后续复用时"} {
 		if !strings.Contains(d.Prompt, want) {
 			t.Fatalf("default 提示词缺少 %q: %q", want, d.Prompt)
 		}
 	}
 	if strings.Contains(d.Prompt, "RUN_RESULT") {
 		t.Fatalf("default 提示词不应复述工具协议细节: %q", d.Prompt)
+	}
+}
+
+func TestLoadOverridesFile(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "prompts.toml")
+	content := `
+default = "主代理定制提示词"
+subagent = "子代理定制提示词"
+archive = "   "
+notice = "自定义检查点"
+`
+	if err := os.WriteFile(good, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadOverridesFile(good)
+	if err != nil {
+		t.Fatalf("LoadOverridesFile failed: %v", err)
+	}
+	if got.Text(DefaultName) != "主代理定制提示词" || got.Text("subagent") != "子代理定制提示词" || got.Text("notice") != "自定义检查点" {
+		t.Fatalf("unexpected overrides: %+v", got)
+	}
+	if got.Text("archive") != Archive {
+		t.Fatalf("blank archive should fallback to builtin")
+	}
+
+	badKey := filepath.Join(dir, "bad_key.toml")
+	if err := os.WriteFile(badKey, []byte(`sub_agent = "typo"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOverridesFile(badKey); err == nil || !strings.Contains(err.Error(), "未知提示词键") {
+		t.Fatalf("expected unknown key error, got: %v", err)
+	}
+
+	badType := filepath.Join(dir, "bad_type.toml")
+	if err := os.WriteFile(badType, []byte(`default = 123`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOverridesFile(badType); err == nil || !strings.Contains(err.Error(), "必须为字符串") {
+		t.Fatalf("expected type error, got: %v", err)
+	}
+
+	if _, err := LoadOverridesFile(filepath.Join(dir, "missing.toml")); err == nil {
+		t.Fatal("expected missing file error")
 	}
 }

@@ -5,7 +5,7 @@
 //   - [tools]    内置工具输出上限与超时控制
 //   - [subagent] 进程内异步子代理并发控制
 //   - [exploration] 资源预算与租约
-//   - [log]      统一结构化审计日志级别、控制台格式与落盘路径
+//   - [log]      统一结构化审计日志级别与落盘路径
 //
 // 查找顺序：显式路径 → $FINALHALO_CONFIG → ./config.toml → ~/.finalhalo/config.toml
 // 优先级：环境变量（FINALHALO_*） > TOML 配置文件 > 内置默认值
@@ -33,19 +33,18 @@ type LLMConfig struct {
 
 // ContextConfig 上下文管理参数（[context]）。
 type ContextConfig struct {
-	MicroMode       string `toml:"micro_mode"`        // capacity
-	ContextWindow   int    `toml:"context_window"`    // env: FINALHALO_CONTEXT_WINDOW
-	MaxOutputTokens int    `toml:"max_output_tokens"` // env: FINALHALO_MAX_OUTPUT_TOKENS
-	KeepRecent      int    `toml:"keep_recent"`       // env: FINALHALO_KEEP_RECENT
+	ContextWindow   int `toml:"context_window"`    // env: FINALHALO_CONTEXT_WINDOW
+	MaxOutputTokens int `toml:"max_output_tokens"` // env: FINALHALO_MAX_OUTPUT_TOKENS
+	KeepRecent      int `toml:"keep_recent"`       // env: FINALHALO_KEEP_RECENT
 }
 
 // PathsConfig 数据与全局资源路径（[paths]）。
 type PathsConfig struct {
-	DataDir   string `toml:"data_dir"`   // env: FINALHALO_DATA_DIR
-	MemoryDir string `toml:"memory_dir"` // env: FINALHALO_MEMORY_DIR
-	ToolDir   string `toml:"tool_dir"`   // env: FINALHALO_TOOL_DIR
-	SkillsDir string `toml:"skills_dir"` // env: FINALHALO_SKILLS_DIR
-	DBFile    string `toml:"db_file"`    // env: FINALHALO_DB
+	DataDir   string `toml:"data_dir"`          // env: FINALHALO_DATA_DIR
+	MemoryDir string `toml:"memory_dir"`        // env: FINALHALO_MEMORY_DIR
+	ToolDir   string `toml:"tool_dir"`          // env: FINALHALO_TOOL_DIR
+	SkillsDir string `toml:"skills_dir"`        // env: FINALHALO_SKILLS_DIR
+	DBFile    string `toml:"db_file,omitempty"` // env: FINALHALO_DB
 }
 
 // ToolsConfig 内置工具运行限制（[tools]）。
@@ -78,9 +77,8 @@ type ExplorationConfig struct {
 
 // LogConfig 统一审计日志配置（[log]）。
 type LogConfig struct {
-	Level  string `toml:"level"`  // debug|info|warn|error，env: FINALHALO_LOG_LEVEL
-	Format string `toml:"format"` // text|json（控制台），env: FINALHALO_LOG_FORMAT
-	File   string `toml:"file"`   // JSONL 审计文件路径（空=data_dir/finalhalo.log，"none"/"-"=仅控制台），env: FINALHALO_LOG_FILE
+	Level string `toml:"level"` // debug|info|warn|error，env: FINALHALO_LOG_LEVEL
+	File  string `toml:"file"`  // JSONL 审计文件路径（空=data_dir/finalhalo.log，"none"/"-"=关闭文件日志），env: FINALHALO_LOG_FILE
 }
 
 // Config 运行时完整配置（文件 + 环境变量合并 + 默认值 + 绝对路径解析）。
@@ -140,9 +138,6 @@ func Load(explicitPath string) (Config, error) {
 
 	applyEnv(&cfg)
 	applyDefaults(&cfg)
-	if cfg.Context.MicroMode != "capacity" {
-		return Config{}, fmt.Errorf("context.micro_mode 仅支持 capacity，收到 %q", cfg.Context.MicroMode)
-	}
 	resolvePaths(&cfg)
 	return cfg, nil
 }
@@ -155,7 +150,6 @@ func applyEnv(c *Config) {
 
 	envInt("FINALHALO_CONTEXT_WINDOW", &c.Context.ContextWindow)
 	envInt("FINALHALO_MAX_OUTPUT_TOKENS", &c.Context.MaxOutputTokens)
-	envStr("FINALHALO_MICRO_MODE", &c.Context.MicroMode)
 	envInt("FINALHALO_KEEP_RECENT", &c.Context.KeepRecent)
 
 	envStr("FINALHALO_DATA_DIR", &c.Paths.DataDir)
@@ -177,7 +171,6 @@ func applyEnv(c *Config) {
 	envInt("FINALHALO_DEFAULT_LEASE_SECONDS", &c.Exploration.DefaultLeaseSeconds)
 
 	envStr("FINALHALO_LOG_LEVEL", &c.Log.Level)
-	envStr("FINALHALO_LOG_FORMAT", &c.Log.Format)
 	envStr("FINALHALO_LOG_FILE", &c.Log.File)
 }
 
@@ -196,9 +189,6 @@ func applyDefaults(c *Config) {
 	}
 	if c.Context.MaxOutputTokens <= 0 {
 		c.Context.MaxOutputTokens = 8000
-	}
-	if c.Context.MicroMode == "" {
-		c.Context.MicroMode = "capacity"
 	}
 	if c.Context.KeepRecent <= 0 {
 		c.Context.KeepRecent = 8
@@ -230,9 +220,6 @@ func applyDefaults(c *Config) {
 	c.Exploration = c.Exploration.WithDefaults()
 	if c.Log.Level == "" {
 		c.Log.Level = "info"
-	}
-	if c.Log.Format == "" {
-		c.Log.Format = "text"
 	}
 }
 

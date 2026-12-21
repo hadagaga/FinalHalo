@@ -149,13 +149,16 @@ func DefinitionsFor(isSubagent bool) []llm.Tool {
 			Type: "function",
 			Function: llm.ToolFunction{
 				Name:        Bash,
-				Description: "执行 shell 命令，返回 exit_code 及独立的非空 stdout、stderr（超长保留首尾，按提示用 read_file 查阅归档）。默认工作目录为当前会话目录。",
+				Description: "执行 shell 命令，返回 exit_code 及独立的非空 stdout、stderr（超长保留首尾，按提示用 read_file 查阅归档）。默认同步。background=true 异步执行，最多 4 个，完成自动通知。管理时仅传 job_id 和 op（wait 可省略 job_id 等待任一任务，可传 wait_sec，默认 120 秒）。Run 退出取消剩余任务。默认工作目录为当前会话目录。",
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"command": map[string]any{"type": "string", "description": "要执行的命令"},
+						"command":    map[string]any{"type": "string", "description": "启动命令，不能与管理参数同用"},
+						"background": map[string]any{"type": "boolean"},
+						"job_id":     map[string]any{"type": "string"},
+						"op":         map[string]any{"type": "string", "enum": []string{"wait", "status", "cancel"}},
+						"wait_sec":   map[string]any{"type": "integer", "minimum": 0, "maximum": 120},
 					},
-					"required": []string{"command"},
 				},
 			},
 		},
@@ -350,7 +353,7 @@ func mergeEnv(base []string, overrides ...string) []string {
 	apply := func(items []string) {
 		for _, item := range items {
 			k, _, ok := strings.Cut(item, "=")
-			if !ok {
+			if !ok || k == "FINALHALO_API_KEY" || k == "OPENAI_API_KEY" || k == "FINALHALO_DB_KEY" || k == "FINALHALO_DB" || k == "FINALHALO_LOG_FILE" {
 				continue
 			}
 			if pos, exists := idx[k]; exists {
@@ -422,7 +425,7 @@ func execCommand(ctx context.Context, sessionID int64, name string, args ...stri
 		if ctx.Err() != nil {
 			reason = ctx.Err().Error() + ": " + reason
 		} else if errors.Is(cctx.Err(), context.DeadlineExceeded) {
-			reason = fmt.Sprintf("执行超时（%s）: %s", timeout, reason)
+			reason = fmt.Sprintf("执行超时（%s），请拆分批次、缩小单次范围或将中间结果实时落盘后再继续: %s", timeout, reason)
 		}
 	}
 	res := formatExecResult(cmd.ProcessState.ExitCode(), capture(reason, limit), stdout.finish(), stderr.finish())
@@ -433,15 +436,29 @@ func execCommand(ctx context.Context, sessionID int64, name string, args ...stri
 
 func runBash(ctx context.Context, sessionID int64, rawArgs string) Result {
 	in, err := parseArgs[struct {
-		Command string `json:"command"`
+		Command    string `json:"command"`
+		Background bool   `json:"background"`
+		JobID      string `json:"job_id"`
+		Op         string `json:"op"`
+		WaitSec    int    `json:"wait_sec"`
 	}](rawArgs)
 	if err != nil {
 		return Result{Error: err.Error()}
+	}
+	jobs, _ := ctx.Value(jobsKey{}).(*Jobs)
+	if in.Op != "" || in.JobID != "" || in.WaitSec != 0 {
+		if in.Command != "" || in.Background || (in.WaitSec != 0 && in.Op != "wait") {
+			return errRes("管理参数不能与执行参数混用")
+		}
+		return jobs.control(ctx, in.JobID, in.Op, in.WaitSec)
 	}
 	if strings.TrimSpace(in.Command) == "" {
 		return Result{Error: "命令为空"}
 	}
 
+	if in.Background {
+		return jobs.start(ctx, sessionID, in.Command)
+	}
 	return execCommand(ctx, sessionID, "bash", "-c", in.Command)
 }
 
@@ -746,7 +763,7 @@ func (r Result) LimitOutput() Result {
 }
 
 func capture(s string, maxLen int) string {
-	return FoldText(s, maxLen, "\\n[字符已截断]\\n")
+	return FoldText(s, maxLen, "\n[字符已截断]\n")
 }
 
 // OutputLimit 是文件分段和用户长文本视图共享的字符预算。

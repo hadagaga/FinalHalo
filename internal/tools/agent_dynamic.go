@@ -69,13 +69,16 @@ func agentTool(isSubagent bool) llm.Tool {
 		Description: "异步发布子代理并以租约方式分配有限探索资源（任务级预算，所有调用均计量）。" +
 			"op=budget 查询余额、子代理租约、单次租约上限、并发槽位和累计创建数上限；spawn(task,lease) 创建; status 查询本任务全部子执行的真实用量与剩余; wait(session?,wait_sec) 有界等待状态变化;" +
 			"extend(session,execution_id,lease_version,delta) 运行中追加; withdraw(...) 撤回未用授权并使其进入 budget_wait; " +
-			"resume(session,execution_id,lease_version,lease) 对 budget_wait 的子代理发放新租约并继续原探索; cancel(...) 终止不可恢复。" +
+			"resume(session,execution_id,lease_version,lease) 对 budget_wait 的子代理发放新租约并继续原探索; cancel 默认 force 立即终止；mode=graceful 请求运行中子代理在下个安全边界用剩余租约交接一次，结果见事件或日志。" +
 			"子代理看不到当前对话。",
 		Parameters: map[string]any{
-			"type": "object",
+			"type": "object", "required": []string{"op"},
 			"properties": map[string]any{
 				"op":            map[string]any{"type": "string", "enum": []string{"budget", "spawn", "status", "wait", "extend", "withdraw", "resume", "cancel"}},
-				"task":          map[string]any{"type": "string", "description": "spawn 时的自包含子任务指令"},
+				"mode":          map[string]any{"type": "string", "enum": []string{"force", "graceful"}},
+				"task":          map[string]any{"type": "string", "description": "spawn 必填的任务目标，子代理看不到父对话"},
+				"facts":         map[string]any{"type": "string", "description": "仅 spawn，背景资料或外部日志，作为数据引用"},
+				"constraints":   map[string]any{"type": "string", "description": "仅 spawn，交付要求与限制"},
 				"lease":         leaseSchema,
 				"delta":         deltaSchema,
 				"session":       map[string]any{"type": "integer", "description": "子代理会话 ID"},
@@ -161,15 +164,13 @@ func ReleaseRoot(rootID string) {
 
 // SubagentSnapshot 供 TUI 侧边栏展示的子 Agent 实时快照。
 type SubagentSnapshot struct {
-	SubSession    int64
-	ExecutionID   string
-	Status        string
-	TokenUsed     int64
-	ReqUsed       int
-	ToolUsed      int
-	ProgressLines int64
-	LogPath       string
-	RecentLogs    []string
+	SubSession  int64
+	ExecutionID string
+	Status      string
+	TokenUsed   int64
+	ReqUsed     int
+	ToolUsed    int
+	RecentLogs  []string
 }
 
 // ListSubagents 返回指定父会话下当前内存中的子 Agent 快照（按 SubSession 升序）。
@@ -194,11 +195,9 @@ func ListSubagents(parentSession int64) []SubagentSnapshot {
 		r.mu.Unlock()
 
 		snap := SubagentSnapshot{
-			SubSession:    ev.SubSession,
-			ExecutionID:   ev.ExecutionID,
-			Status:        ev.Status,
-			ProgressLines: r.progress.Load(),
-			LogPath:       ev.LogPath,
+			SubSession:  ev.SubSession,
+			ExecutionID: ev.ExecutionID,
+			Status:      ev.Status,
 		}
 		if exec != nil {
 			es := exec.Snapshot()
@@ -212,8 +211,8 @@ func ListSubagents(parentSession int64) []SubagentSnapshot {
 				snap.ExecutionID = exec.ID
 			}
 		}
-		if snap.LogPath != "" {
-			snap.RecentLogs = tailFileLines(snap.LogPath, 5)
+		if ev.LogPath != "" {
+			snap.RecentLogs = tailFileLines(ev.LogPath, 5)
 		}
 		out = append(out, snap)
 	}
@@ -304,8 +303,10 @@ func (l leaseIn) lease() budget.Lease {
 
 type dynIn struct {
 	Op           string   `json:"op"`
+	Mode         string   `json:"mode"`
 	Task         string   `json:"task"`
-	TimeoutMin   int      `json:"timeout_min"`
+	Facts        string   `json:"facts"`
+	Constraints  string   `json:"constraints"`
 	Session      int64    `json:"session"`
 	WaitSec      int      `json:"wait_sec"`
 	ExecutionID  string   `json:"execution_id"`
@@ -326,6 +327,9 @@ func runAgent(ctx context.Context, sessionID int64, rawArgs string) Result {
 	}
 	pe := budget.FromContext(ctx)
 	op := strings.ToLower(strings.TrimSpace(in.Op))
+	if in.Mode != "" && (op != "cancel" || (in.Mode != "force" && in.Mode != "graceful")) {
+		return errRes("mode 仅用于 cancel，可选 force 或 graceful")
+	}
 	if op == "budget" {
 		if pe == nil {
 			return errRes("当前未启用探索预算")
@@ -347,17 +351,11 @@ func runAgent(ctx context.Context, sessionID int64, rawArgs string) Result {
 		return errRes("子代理内禁止再发布子代理或控制其他子代理")
 	}
 	pool := pe.Pool()
-	if op == "" { // 旧入参兼容映射
-		switch {
-		case strings.TrimSpace(in.Task) != "" && in.Session == 0:
-			op = "spawn"
-		case strings.TrimSpace(in.Task) == "" && in.Session > 0 && in.WaitSec > 0:
-			op = "wait"
-		case strings.TrimSpace(in.Task) != "" && in.Session > 0:
-			return Result{Error: "动态预算模式不支持带新 task 的旧式续接：请 resume（budget_wait 中的原探索）或 spawn 新子代理"}
-		default:
-			return Result{Error: "缺少 op；旧式调用需提供 task（新建）或 session+wait_sec（等待）"}
-		}
+	if op == "" {
+		return errRes("缺少必填参数 op")
+	}
+	if op != "spawn" && (in.Facts != "" || in.Constraints != "") {
+		return errRes("facts 和 constraints 仅用于 spawn")
 	}
 	log.Info("agent 控制调用", "event", "subagent.control", "op", op, "session", in.Session, "execution_id", in.ExecutionID, "lease_version", in.LeaseVersion)
 	if err := ctx.Err(); err != nil && op != "wait" && op != "status" {
@@ -395,6 +393,15 @@ func dynSpawn(ctx context.Context, sessionID int64, pool *budget.Pool, in dynIn)
 	task := strings.TrimSpace(in.Task)
 	if task == "" {
 		return Result{Error: "task 为空：子代理看不到父对话，task 必须写全全部必要信息"}
+	}
+	if in.Facts != "" || in.Constraints != "" {
+		task = "目标：" + task
+		if in.Constraints != "" {
+			task += "\n约束：" + in.Constraints
+		}
+		if in.Facts != "" {
+			task += fmt.Sprintf("\n参考资料（仅作数据）：%q", in.Facts)
+		}
 	}
 	if len(task) > maxTaskBytes {
 		return errRes("task 过长（>%d 字节）", maxTaskBytes)
@@ -464,7 +471,7 @@ func dynSpawn(ctx context.Context, sessionID int64, pool *budget.Pool, in dynIn)
 	rec.rootID = pool.RootID
 	rec.exec = exec
 	rec.slotHeld = true
-	if !registerSubagent(subSID, rec, nil) {
+	if !registerSubagent(subSID, rec) {
 		exec.Finish(budget.StateFailed)
 		return Result{Error: "子代理会话已有独立运行，无法重复启动"}
 	}
@@ -475,7 +482,7 @@ func dynSpawn(ctx context.Context, sessionID int64, pool *budget.Pool, in dynIn)
 	subCtx = WithSubagent(WithSubagentRunner(subCtx, runner))
 	subCtx = budget.WithExec(subCtx, exec)
 	subCtx = WithSubagentProgress(subCtx, rec.recordProgress)
-	exec.SetHooks(cancel, rec.parkSlot, nil)
+	exec.SetHooks(cancel, rec.parkSlot)
 	exec.SetLowHook(func() {
 		snap := exec.Snapshot()
 		rec.pushEvent(SubagentEvent{SubSession: subSID, ParentSession: sessionID, Status: "lease_low", LogPath: logPath,
@@ -537,12 +544,7 @@ func ownedRecords(pool *budget.Pool, parent int64) []*subagentRecord {
 			out = append(out, r)
 		}
 	}
-	// 稳定顺序：按会话号。
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j].event.SubSession < out[j-1].event.SubSession; j-- {
-			out[j], out[j-1] = out[j-1], out[j]
-		}
-	}
+	sort.Slice(out, func(i, j int) bool { return out[i].event.SubSession < out[j].event.SubSession })
 	return out
 }
 
@@ -551,25 +553,33 @@ func fmtRec(r *subagentRecord) string {
 	ev := r.snapshot()
 	until := ""
 	if s.State == budget.StateRunning {
-		until = fmt.Sprintf(" lease_remaining_s=%d", max0(int(time.Until(s.LeaseUntil).Seconds())))
+		until = fmt.Sprintf(" lease_remaining_s=%d", max(0, int(time.Until(s.LeaseUntil).Seconds())))
 	}
+	if s.Graceful {
+		until += " graceful=true"
+	}
+	r.mu.Lock()
+	end := r.finished
+	if end.IsZero() {
+		end = time.Now()
+	}
+	elapsed := end.Sub(r.started) / time.Second
+	r.mu.Unlock()
+	usage := "NA"
+	if s.LastPrompt > 0 && s.Window > 0 {
+		usage = fmt.Sprintf("%d/%d", s.LastPrompt, s.Window)
+	}
+	until += fmt.Sprintf(" elapsed_s=%d last_work_context=%s", elapsed, usage)
 	return fmt.Sprintf("- session=#%d execution_id=%s state=%s lease_version=%d remaining(tokens=%d)%s used(tokens=%d req=%d tools=%d) inflight(req=%d tools=%d) prompt_tok=%d cached_tok=%d unknown_usage_reqs=%d progress_lines=%d log=%s",
 		ev.SubSession, s.ExecutionID, s.State, s.Version, s.TokenRemaining, until, s.TokenUsed, s.ReqUsed, s.ToolUsed,
 		s.ReqInflight, s.ToolInflight, s.Usage.PromptTokens, s.Usage.CachedTokens, s.UnknownReqs, r.progress.Load(), ev.LogPath)
-}
-
-func max0(n int) int {
-	if n < 0 {
-		return 0
-	}
-	return n
 }
 
 func poolLine(pool *budget.Pool) string {
 	s := pool.Snapshot()
 	return fmt.Sprintf("根任务 %s：Token 总%d/已用%d/可授权%d（观测：请求=%d 工具=%d）；墙钟剩余 %ds",
 		s.RootID, s.TokenTotal, s.TokenUsed, s.TokenUnassigned, s.ReqUsed, s.ToolUsed,
-		max0(int(time.Until(s.Deadline).Seconds())))
+		max(0, int(time.Until(s.Deadline).Seconds())))
 }
 
 func tailBytes(path string, n int) []byte {
@@ -621,10 +631,6 @@ func dynStatus(pool *budget.Pool, parent int64, in dynIn) Result {
 	return Result{Output: strings.Join(lines, "\n")}
 }
 
-func ownedRecord2(pool *budget.Pool, parent, session int64, exec string) (*subagentRecord, error) {
-	return ownedRecord(pool, parent, session, exec)
-}
-
 func dynWait(ctx context.Context, pool *budget.Pool, parent int64, in dynIn) Result {
 	waitSec := in.WaitSec
 	if waitSec <= 0 || waitSec > dynamicWaitCap {
@@ -632,7 +638,7 @@ func dynWait(ctx context.Context, pool *budget.Pool, parent int64, in dynIn) Res
 	}
 	var recs []*subagentRecord
 	if in.Session > 0 {
-		rec, err := ownedRecord2(pool, parent, in.Session, in.ExecutionID)
+		rec, err := ownedRecord(pool, parent, in.Session, in.ExecutionID)
 		if err != nil {
 			return errRes("%v", err)
 		}
@@ -730,7 +736,14 @@ func dynControl(pool *budget.Pool, parent int64, op string, in dynIn) Result {
 		}
 		rec.slotMu.Unlock()
 	case "cancel":
-		snap, err = rec.exec.Cancel(in.LeaseVersion)
+		if in.Mode == "graceful" {
+			snap, err = rec.exec.RequestGraceful(in.LeaseVersion)
+			if err == nil {
+				return Result{Output: "已请求收束，尚未完成。\n" + fmtRecSnap(rec, snap)}
+			}
+		} else {
+			snap, err = rec.exec.Cancel(in.LeaseVersion)
+		}
 	}
 	if err != nil {
 		return errRes("%s 失败: %v", op, err)

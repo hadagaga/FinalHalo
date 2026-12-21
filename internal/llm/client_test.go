@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hadagaga/FinalHalo/internal/budget"
+	"github.com/openai/openai-go"
 )
 
 func testPool(t *testing.T, tokens int64) (*budget.Pool, *budget.Exec) {
@@ -166,7 +167,7 @@ func TestAdmissionDenyAndNoSDKRetry(t *testing.T) {
 		t.Fatalf("SDK retried: %d hits", hits.Load())
 	}
 	// 扣光 Token 后本地拒绝，不发 HTTP 请求
-	tk, _ := ex.AdmitLLM()
+	tk, _ := ex.AdmitRequest(context.Background())
 	tk.Settle(budget.Usage{Known: true, PromptTokens: 100})
 	if _, _, err := c.ChatStream(ctx, []Message{{Role: RoleUser, Content: "x"}}, nil, nil); !errors.Is(err, budget.ErrDenied) {
 		t.Fatalf("want denied, got %v", err)
@@ -411,5 +412,62 @@ func TestMessageStats(t *testing.T) {
 	n, count, size := messageStats([]Message{{Role: RoleUser, Content: "hi", Images: []ImagePart{{DataURL: "abc"}, {DataURL: "defg"}}}})
 	if n != 13 || count != 2 || size != 7 {
 		t.Fatal(n, count, size)
+	}
+}
+
+func TestReasoningAudit(t *testing.T) {
+	var got any = "NA"
+	for _, tc := range []struct {
+		raw  string
+		want any
+	}{
+		{`{}`, "NA"}, {`{"completion_tokens_details":{"reasoning_tokens":0}}`, int64(0)},
+		{`{"completion_tokens_details":{"reasoning_tokens":42}}`, int64(42)}, {`{"completion_tokens":99}`, int64(42)},
+	} {
+		var u openai.CompletionUsage
+		if err := json.Unmarshal([]byte(tc.raw), &u); err != nil {
+			t.Fatal(err)
+		}
+		updateReasoning(&got, u)
+		if got != tc.want {
+			t.Fatalf("got %v want %v", got, tc.want)
+		}
+	}
+}
+
+func TestThinkingOptionsMatchRequest(t *testing.T) {
+	for _, tc := range []struct{ host, model, options string }{
+		{"API.DeepSeek.com:443", "test", "auto,off,on"},
+		{"proxy.example", "deepseek-flash", "auto,off,low,medium,high"},
+		{"api.deepseek.com.example", "test", "auto,off,low,medium,high"},
+		{"proxy.example", "gpt-5", "auto,low,medium,high"},
+	} {
+		c := NewClient(Config{BaseURL: "https://" + tc.host + "/v1", Model: tc.model, APIKey: "test"})
+		if got := strings.Join(c.ThinkingOptions(), ","); got != tc.options {
+			t.Fatal(tc.host, got)
+		}
+		if tc.options == "auto,off,on" {
+			continue
+		}
+		for _, level := range c.ThinkingOptions() {
+			c.SetThinking(level)
+			body, err := json.Marshal(c.newParams([]Message{{Role: RoleAssistant, Content: "ok", ReasoningContent: "private"}}, []Tool{{Type: "function", Function: ToolFunction{Name: "f"}}}, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var req map[string]any
+			if err = json.Unmarshal(body, &req); err != nil {
+				t.Fatal(err)
+			}
+			var want any = level
+			if level == "auto" {
+				want = nil
+			} else if level == "off" {
+				want = "none"
+			}
+			if req["reasoning_effort"] != want || req["thinking"] != nil || strings.Contains(string(body), "reasoning_content") {
+				t.Fatal(tc.host, level, string(body))
+			}
+		}
 	}
 }

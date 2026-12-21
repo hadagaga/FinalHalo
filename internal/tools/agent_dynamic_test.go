@@ -86,9 +86,13 @@ func TestU14_SubagentCannotControl(t *testing.T) {
 
 // U02/U30：非法/恶意入参被校验拒绝，账本无部分更新。
 func TestDynamicSpawnValidation(t *testing.T) {
+	if required := agentTool(false).Function.Parameters["required"]; !reflect.DeepEqual(required, []string{"op"}) {
+		t.Fatal(required)
+	}
 	ctx, pool := dynCtx(t)
 	before := pool.Snapshot()
 	bad := []string{
+		`{"task":"x"}`, `{"session":5,"wait_sec":1}`,
 		`{"op":"spawn"}`,
 		`{"op":"spawn","task":"x","lease":{"tokens":-1,"seconds":10}}`,
 		`{"op":"spawn","task":"x","lease":{"tokens":0,"seconds":10}}`,
@@ -220,7 +224,7 @@ func TestU22_LowWaterAndEventFilter(t *testing.T) {
 	}
 	e := pool.List()[0]
 	for i := 0; i < 2; i++ {
-		tk, err := e.AdmitLLM()
+		tk, err := e.AdmitRequest(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -286,7 +290,7 @@ type heldResultRunner struct {
 }
 
 func (r heldResultRunner) RunSubagent(ctx context.Context, _ int64, _ string) (string, error) {
-	ticket, err := budget.FromContext(ctx).AdmitLLM()
+	ticket, err := budget.FromContext(ctx).AdmitRequest(context.Background())
 	if err != nil {
 		return "", err
 	}
@@ -377,13 +381,13 @@ func TestReleaseRootLateFinish(t *testing.T) {
 	const id int64 = 888
 	r := newSubagentRecord(55, id, "")
 	r.rootID = "late"
-	if !registerSubagent(id, r, nil) {
+	if !registerSubagent(id, r) {
 		t.Fatal("register")
 	}
 	ev := SubagentEvent{ParentSession: 55, RootID: r.rootID, EventID: "event"}
 	r.pushEvent(ev)
 	ReleaseRoot(r.rootID)
-	if registerSubagent(id, r, nil) {
+	if registerSubagent(id, r) {
 		t.Fatal("未结束记录必须继续占用会话")
 	}
 	r.pushEvent(ev)
@@ -407,7 +411,7 @@ func TestLateParkKeepsResumedSlot(t *testing.T) {
 	r.exec = e
 	r.rootID = pool.RootID
 	_, _, r.slotHeld = acquireSubagentSlot()
-	if !r.slotHeld || !registerSubagent(2, r, nil) {
+	if !r.slotHeld || !registerSubagent(2, r) {
 		t.Fatal("register")
 	}
 	defer r.finish("done", "")
@@ -472,5 +476,37 @@ func TestBudgetCapacitySnapshot(t *testing.T) {
 	t.Setenv("FINALHALO_MAX_SUBAGENTS", "3")
 	if !reflect.DeepEqual(before, agentTool(false)) {
 		t.Fatal("dynamic capacity changed tool schema")
+	}
+}
+
+func TestLastWorkContext(t *testing.T) {
+	_, p := dynCtx(t)
+	e, err := p.Grant(budget.Lease{Tokens: 300, Seconds: 30}, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newSubagentRecord(1, 2, "")
+	r.exec = e
+	r.started = time.Now().Add(-10 * time.Second)
+	r.finished = r.started.Add(4 * time.Second)
+	for _, n := range []int{0, 123, 0} {
+		e.RecordWorkContext(n, 500)
+		got := fmtRec(r)
+		want := "NA"
+		if n > 0 {
+			want = "123/500"
+		}
+		if !strings.Contains(got, "elapsed_s=4 last_work_context="+want) {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestSpawnSectionsValidation(t *testing.T) {
+	ctx, _ := dynCtx(t)
+	for _, args := range []string{`{"op":"status","facts":"x"}`, `{"op":"wait","constraints":"x"}`, `{"op":"spawn","facts":"x"}`, `{"op":"spawn","task":"x","facts":"` + strings.Repeat("a", maxTaskBytes) + `"}`} {
+		if r := runAgent(ctx, 1, args); r.Error == "" || strings.Contains(r.Error, "未注入") {
+			t.Fatal(r)
+		}
 	}
 }

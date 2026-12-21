@@ -1,14 +1,12 @@
 // Package logging 提供 FinalHalo 后端统一的结构化审计日志入口（基于标准库 log/slog）。
 //
 // 特性：
-//   - 双路分发：控制台（stderr，text/json 可配）+ 可选 JSONL 审计日志文件；
 //   - 统一 component / session / subagent 维度，便于测试回溯与线上故障定位；
 //   - 提供零分配 TextStats 与 O(maxRunes) Preview，避免大文本输出刷爆日志。
 package logging
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,10 +20,8 @@ import (
 
 // Config 日志初始化配置（对应 config.toml [log] 分块）。
 type Config struct {
-	Level          string // "debug" | "info" | "warn" | "error"，默认 "info"
-	Format         string // "text" | "json"，控制台输出格式，默认 "text"
-	File           string // 审计日志文件路径（JSONL 追加写入）；空或 "none"/"-" 表示不写文件
-	DisableConsole bool   // 为 true 时不输出到 os.Stderr（TUI 模式下避免日志冲毁屏幕）
+	Level string // "debug" | "info" | "warn" | "error"，默认 "info"
+	File  string // 审计日志文件路径（JSONL 追加写入）；空或 "none"/"-" 表示不写文件
 }
 
 var (
@@ -40,18 +36,11 @@ type ctxKey int
 const (
 	sessionKey ctxKey = iota + 1
 	subagentKey
+	summaryAttemptKey
 )
 
 func init() {
-	globalLogger.Store(newDefaultLogger())
-}
-
-func newDefaultLogger() *slog.Logger {
-	h := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level:       slog.LevelInfo,
-		ReplaceAttr: redactAttr,
-	})
-	return slog.New(h)
+	globalLogger.Store(slog.New(slog.DiscardHandler))
 }
 
 func redactAttr(_ []string, a slog.Attr) slog.Attr {
@@ -80,22 +69,8 @@ func ParseLevel(s string) slog.Level {
 	}
 }
 
-// Init 初始化全局日志：控制台写 os.Stderr，若 cfg.File 有效则同步追加写入 JSONL 文件。
-// 若审计日志文件打开失败，自动降级为仅 stderr 并记录一条 WARN，同时返回错误供上层感知。
+// Init 将审计日志追加到 JSONL 文件。未启用或打开失败时丢弃输出。
 func Init(cfg Config) error {
-	lvl := ParseLevel(cfg.Level)
-	opts := &slog.HandlerOptions{Level: lvl, ReplaceAttr: redactAttr}
-
-	var handlers []slog.Handler
-	if !cfg.DisableConsole {
-		var consoleHandler slog.Handler
-		if strings.EqualFold(strings.TrimSpace(cfg.Format), "json") {
-			consoleHandler = slog.NewJSONHandler(os.Stderr, opts)
-		} else {
-			consoleHandler = slog.NewTextHandler(os.Stderr, opts)
-		}
-		handlers = append(handlers, consoleHandler)
-	}
 	var openErr error
 	var newFile *os.File
 
@@ -109,19 +84,8 @@ func Init(cfg Config) error {
 				openErr = fmt.Errorf("打开审计日志文件失败 %s: %w", fPath, err)
 			} else {
 				newFile = f
-				handlers = append(handlers, slog.NewJSONHandler(f, opts))
 			}
 		}
-	}
-
-	var rootHandler slog.Handler
-	switch len(handlers) {
-	case 0:
-		rootHandler = slog.NewTextHandler(io.Discard, opts)
-	case 1:
-		rootHandler = handlers[0]
-	default:
-		rootHandler = multiHandler(handlers)
 	}
 
 	fileMu.Lock()
@@ -129,15 +93,13 @@ func Init(cfg Config) error {
 	auditFile = newFile
 	fileMu.Unlock()
 
-	l := slog.New(rootHandler)
-	globalLogger.Store(l)
-	slog.SetDefault(l)
-
+	if newFile == nil {
+		SetLogger(nil)
+	} else {
+		SetLogger(WriterLogger(newFile, cfg.Level))
+	}
 	if oldFile != nil && oldFile != newFile {
 		_ = oldFile.Close()
-	}
-	if openErr != nil {
-		l.Warn("审计日志文件不可用，已降级为仅控制台输出", "event", "log.file_open_failed", "file", fPath, "err", openErr)
 	}
 	return openErr
 }
@@ -157,7 +119,7 @@ func Close() error {
 // SetLogger 替换全局 logger（主要用于单测捕获或自定义输出）。
 func SetLogger(l *slog.Logger) {
 	if l == nil {
-		l = newDefaultLogger()
+		l = slog.New(slog.DiscardHandler)
 	}
 	globalLogger.Store(l)
 	slog.SetDefault(l)
@@ -166,9 +128,6 @@ func SetLogger(l *slog.Logger) {
 // L 返回绑定了 component 字段的统一结构化 logger。
 func L(component string) *slog.Logger {
 	l := globalLogger.Load()
-	if l == nil {
-		l = newDefaultLogger()
-	}
 	if component == "" {
 		return l
 	}
@@ -198,6 +157,11 @@ func SessionID(ctx context.Context) int64 {
 	return v
 }
 
+// WithSummaryAttempt 关联摘要请求和保存结果。
+func WithSummaryAttempt(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, summaryAttemptKey, id)
+}
+
 // FromContext 返回带 component 以及上下文中的 session / subagent 字段的 logger。
 func FromContext(ctx context.Context, component string) *slog.Logger {
 	l := L(component)
@@ -206,6 +170,9 @@ func FromContext(ctx context.Context, component string) *slog.Logger {
 	}
 	if sid, _ := ctx.Value(sessionKey).(int64); sid > 0 {
 		l = l.With(slog.Int64("session", sid))
+	}
+	if id, ok := ctx.Value(summaryAttemptKey).(string); ok {
+		l = l.With("summary_attempt", id)
 	}
 	if sub, _ := ctx.Value(subagentKey).(bool); sub {
 		l = l.With(slog.Bool("subagent", true))
@@ -297,47 +264,7 @@ func TextStats(s string) (bytesCount, lines, maxLineBytes int) {
 	return bytesCount, lines, maxLineBytes
 }
 
-// multiHandler 将同一条日志同时分发给多个 slog.Handler（console + JSONL file）。
-type multiHandler []slog.Handler
-
-func (m multiHandler) Enabled(ctx context.Context, level slog.Level) bool {
-	for _, h := range m {
-		if h.Enabled(ctx, level) {
-			return true
-		}
-	}
-	return false
-}
-
-func (m multiHandler) Handle(ctx context.Context, r slog.Record) error {
-	var errs []error
-	for _, h := range m {
-		if h.Enabled(ctx, r.Level) {
-			if err := h.Handle(ctx, r.Clone()); err != nil {
-				errs = append(errs, err)
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func (m multiHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	next := make(multiHandler, len(m))
-	for i, h := range m {
-		next[i] = h.WithAttrs(attrs)
-	}
-	return next
-}
-
-func (m multiHandler) WithGroup(name string) slog.Handler {
-	next := make(multiHandler, len(m))
-	for i, h := range m {
-		next[i] = h.WithGroup(name)
-	}
-	return next
-}
-
-// WriterLogger 构造写入指定 io.Writer 的 JSON logger，便于外部测试捕获。
+// WriterLogger 构造写入指定 io.Writer 的 JSON logger，按级别过滤并脱敏。
 func WriterLogger(w io.Writer, level string) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{
 		Level:       ParseLevel(level),

@@ -273,3 +273,11 @@ func TestForeignKeysOnReconnect(t *testing.T) {
 		t.Fatal("orphan accepted")
 	}
 }
+
+func TestOpenRequiresPath(t *testing.T) {
+	t.Setenv("FINALHALO_DB", filepath.Join(t.TempDir(), "unexpected.db"))
+	if db, err := Open(""); err == nil {
+		db.Close()
+		t.Fatal("empty database path accepted")
+	}
+}

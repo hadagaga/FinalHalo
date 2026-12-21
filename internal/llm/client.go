@@ -39,7 +39,7 @@ func admitRequest(ctx context.Context) (*budget.Ticket, []option.RequestOption, 
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	tk, err := e.AdmitLLM()
+	tk, err := e.AdmitRequest(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -191,15 +191,15 @@ func NewClient(cfg Config) *Client {
 	return c
 }
 
-// ThinkingOptions 根据当前模型与端点自动推断可选思考强度档位。
-func (c *Client) ThinkingOptions() []string {
+func (c *Client) isDeepSeekEndpoint() bool {
 	endpoint, _ := url.Parse(c.cfg.BaseURL)
-	host := ""
-	if endpoint != nil {
-		host = strings.ToLower(endpoint.Hostname())
-	}
+	return endpoint != nil && strings.EqualFold(endpoint.Hostname(), "api.deepseek.com")
+}
+
+// ThinkingOptions 按请求实际使用的协议展示思考档位。
+func (c *Client) ThinkingOptions() []string {
 	model := strings.ToLower(c.cfg.Model)
-	if strings.Contains(host, "deepseek") || strings.Contains(model, "deepseek") {
+	if c.isDeepSeekEndpoint() {
 		return []string{"auto", "off", "on"}
 	}
 	if strings.HasPrefix(model, "o1") || strings.HasPrefix(model, "o3") || strings.HasPrefix(model, "o4") || strings.HasPrefix(model, "gpt-5") {
@@ -345,8 +345,7 @@ func fromSDKMessage(m openai.ChatCompletionMessage) Message {
 
 // newParams 构造请求参数。
 func (c *Client) newParams(msgs []Message, tools []Tool, maxTokens int) openai.ChatCompletionNewParams {
-	endpoint, _ := url.Parse(c.cfg.BaseURL)
-	isDeepSeek := endpoint != nil && strings.EqualFold(endpoint.Hostname(), "api.deepseek.com")
+	isDeepSeek := c.isDeepSeekEndpoint()
 	deepSeekTools := len(tools) > 0 && isDeepSeek
 	level := c.Thinking()
 	replayReasoning := deepSeekTools && level != "off"
@@ -401,29 +400,36 @@ func (c *Client) ChatMax(ctx context.Context, messages []Message, tools []Tool, 
 
 	tk, ropts, aerr := admitRequest(ctx)
 	if aerr != nil {
-		log.Warn("LLM 请求被预算拒绝", "event", "llm.budget_denied", "mode", "sync", "err", aerr)
+		log.Warn("LLM 请求被预算拒绝", "event", "llm.budget_denied", "finish_reason", "NA", "reasoning_tokens", "NA", "mode", "sync", "err", aerr)
 		return Message{}, 0, aerr
 	}
 	resp, err := c.sdk.Chat.Completions.New(ctx, c.newParams(messages, tools, maxTokens), ropts...)
 	dur := time.Since(t0).Milliseconds()
 	if err != nil {
 		settle(tk, budget.Usage{})
-		log.Warn("LLM 请求失败", "event", "llm.request_error", "mode", "sync", "model", c.cfg.Model, "duration_ms", dur, "canceled", ctx.Err() != nil, "err", err)
+		log.Warn("LLM 请求失败", "event", "llm.request_error", "mode", "sync", "finish_reason", "NA", "reasoning_tokens", "NA", "model", c.cfg.Model, "duration_ms", dur, "canceled", ctx.Err() != nil, "err", err)
 		return Message{}, 0, err
 	}
 	var usage budget.Usage
+	var reasoning any = "NA"
 	if resp.JSON.Usage.Valid() {
 		updateUsage(&usage, resp.Usage)
+		updateReasoning(&reasoning, resp.Usage)
 	}
 	settle(tk, usage)
 	if len(resp.Choices) == 0 {
 		err := fmt.Errorf("LLM API 返回空 choices")
-		log.Warn("LLM 请求返回空 choices", append([]any{"event", "llm.request_error", "mode", "sync", "model", c.cfg.Model, "duration_ms", dur, "canceled", false, "err", err}, usageAttributes(usage)...)...)
+		log.Warn("LLM 请求返回空 choices", usageAttributes(usage, "", reasoning,
+			"event", "llm.request_error", "mode", "sync", "model", c.cfg.Model,
+			"duration_ms", dur, "canceled", false, "err", err)...)
 		return Message{}, 0, err
 	}
 	out := fromSDKMessage(resp.Choices[0].Message)
-	log.Info("LLM 请求完成", append([]any{"event", "llm.request_done", "mode", "sync", "model", c.cfg.Model, "duration_ms", dur, "completion_bytes", len(out.Content), "tool_calls", len(out.ToolCalls)}, usageAttributes(usage)...)...)
-	return checkedReply(out, resp.Choices[0].FinishReason, usage.PromptTokens)
+	checked, ptok, checkErr := checkedReply(out, resp.Choices[0].FinishReason, usage.PromptTokens)
+	log.Info("LLM 请求完成", usageAttributes(usage, resp.Choices[0].FinishReason, reasoning,
+		"event", "llm.request_done", "mode", "sync", "model", c.cfg.Model,
+		"duration_ms", dur, "completion_bytes", len(out.Content), "tool_calls", len(out.ToolCalls), "output_valid", checkErr == nil)...)
+	return checked, ptok, checkErr
 }
 
 // Usage fields are cumulative, and some compatible servers send them in separate chunks.
@@ -443,12 +449,21 @@ func updateUsage(u *budget.Usage, usage openai.CompletionUsage) {
 	u.Known = u.PromptKnown && u.CompletionKnown && u.CachedKnown
 }
 
-func usageAttributes(u budget.Usage) []any {
-	return []any{
+func updateReasoning(dst *any, usage openai.CompletionUsage) {
+	d := usage.CompletionTokensDetails
+	if d.JSON.ReasoningTokens.Valid() && d.ReasoningTokens >= 0 {
+		*dst = d.ReasoningTokens
+	}
+}
+
+func usageAttributes(u budget.Usage, finish string, reasoning any, fields ...any) []any {
+	if finish == "" {
+		finish = "NA"
+	}
+	return append(fields, "finish_reason", finish, "reasoning_tokens", reasoning,
 		"prompt_tokens", u.PromptTokens, "prompt_tokens_known", u.PromptKnown,
 		"cached_tokens", u.CachedTokens, "cached_tokens_known", u.CachedKnown,
-		"completion_tokens", u.CompletionTokens, "completion_tokens_known", u.CompletionKnown,
-	}
+		"completion_tokens", u.CompletionTokens, "completion_tokens_known", u.CompletionKnown)
 }
 
 // --- 流式 ---
@@ -549,12 +564,28 @@ func (c *Client) ChatStream(ctx context.Context, messages []Message, tools []Too
 
 	tk, ropts, aerr := admitRequest(ctx)
 	if aerr != nil {
-		log.Warn("LLM 流式请求被预算拒绝", "event", "llm.budget_denied", "mode", "stream", "err", aerr)
+		log.Warn("LLM 流式请求被预算拒绝", "event", "llm.budget_denied", "finish_reason", "NA", "reasoning_tokens", "NA", "mode", "stream", "err", aerr)
 		return Message{}, 0, aerr
 	}
 	var usage budget.Usage
+	var reasoning any = "NA"
 	defer func() { settle(tk, usage) }()
 	p := c.newParams(messages, tools, 0)
+	// 在 SDK 投影上核对边界与紧邻摘要，不记录正文。
+	for i := len(p.Messages) - 1; i >= 0; i-- {
+		u := p.Messages[i].OfUser
+		if u == nil || u.Name.Value != BoundaryName {
+			continue
+		}
+		tail := (Message{Role: RoleUser, Name: BoundaryName, Content: u.Content.OfString.Value}).TailStart()
+		visible := false
+		if i+1 < len(p.Messages) {
+			next := p.Messages[i+1].OfUser
+			visible = next != nil && next.Name.Value == SummaryName && next.Content.OfString.Value != ""
+		}
+		log.Info("工作请求归档投影", "event", "compact.projection", "tail_start_id", tail, "summary_present", visible)
+		break
+	}
 	if audit, ok := ctx.Value(auditKey{}).(func(int64, []Message, openai.ChatCompletionNewParams)); ok {
 		audit(logging.SessionID(ctx), messages, p)
 	}
@@ -577,6 +608,7 @@ func (c *Client) ChatStream(ctx context.Context, messages []Message, tools []Too
 		chunks++
 		if chunk.JSON.Usage.Valid() {
 			updateUsage(&usage, chunk.Usage)
+			updateReasoning(&reasoning, chunk.Usage)
 		}
 		for _, choice := range chunk.Choices {
 			if choice.Index != 0 {
@@ -605,12 +637,17 @@ func (c *Client) ChatStream(ctx context.Context, messages []Message, tools []Too
 		err = fmt.Errorf("模型响应缺少结束标记，已丢弃未完成的回复: %w", io.ErrUnexpectedEOF)
 	}
 	if err != nil {
-		log.Warn("LLM 流式请求失败", append([]any{"event", "llm.request_error", "mode", "stream", "model", c.cfg.Model, "duration_ms", dur, "ttft_ms", ttftMs, "chunks", chunks, "canceled", ctx.Err() != nil, "err", err}, usageAttributes(usage)...)...)
+		log.Warn("LLM 流式请求失败", usageAttributes(usage, finish, reasoning,
+			"event", "llm.request_error", "mode", "stream", "model", c.cfg.Model,
+			"duration_ms", dur, "ttft_ms", ttftMs, "chunks", chunks, "canceled", ctx.Err() != nil, "err", err)...)
 		return Message{}, 0, err
 	}
 	msg := acc.message()
-	log.Info("LLM 流式请求完成", append([]any{"event", "llm.request_done", "mode", "stream", "model", c.cfg.Model, "duration_ms", dur, "ttft_ms", ttftMs, "completion_bytes", len(msg.Content), "tool_calls", len(msg.ToolCalls), "chunks", chunks}, usageAttributes(usage)...)...)
-	return checkedReply(msg, finish, usage.PromptTokens)
+	checked, ptok, checkErr := checkedReply(msg, finish, usage.PromptTokens)
+	log.Info("LLM 流式请求完成", usageAttributes(usage, finish, reasoning,
+		"event", "llm.request_done", "mode", "stream", "model", c.cfg.Model,
+		"duration_ms", dur, "ttft_ms", ttftMs, "completion_bytes", len(msg.Content), "tool_calls", len(msg.ToolCalls), "chunks", chunks, "output_valid", checkErr == nil)...)
+	return checked, ptok, checkErr
 }
 
 // TailStart 读取宿主归档边界。用户正文即使包含相同文本也不是边界。

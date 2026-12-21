@@ -12,14 +12,17 @@ __pycache__/
 experiments/
 /finalhalo
 
-# 仅公开构建脚本
+# 仅公开构建和离线审计脚本
 /scripts/*
 !/scripts/build.sh
+!/scripts/audit_compaction.py
+!/scripts/test_audit_compaction.py
 
 # 本地文档目录（不入库）
 docs/
 
 # 本地环境变量与 AI 工具配置
 .env
+AGENTS.md
 .claude/
 .workbuddy/

@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,7 +42,7 @@ type roleMock struct {
 func newRoleMock(t *testing.T, parent, child func(int, string) []map[string]any) *roleMock {
 	m := &roleMock{parentFn: parent, childFn: child}
 	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, readErr := io.ReadAll(r.Body)
 		var body struct {
 			Messages []reqMsg `json:"messages"`
 			Tools    []struct {
@@ -50,7 +51,10 @@ func newRoleMock(t *testing.T, parent, child func(int, string) []map[string]any)
 				} `json:"function"`
 			} `json:"tools"`
 		}
-		_ = json.Unmarshal(raw, &body)
+		if readErr != nil || json.Unmarshal(raw, &body) != nil || len(body.Messages) == 0 {
+			http.Error(w, "invalid messages", http.StatusBadRequest)
+			return
+		}
 		last := ""
 		for i := len(body.Messages) - 1; i >= 0; i-- {
 			if body.Messages[i].Role == "tool" {
@@ -58,7 +62,7 @@ func newRoleMock(t *testing.T, parent, child func(int, string) []map[string]any)
 				break
 			}
 		}
-		isChild := len(body.Messages) > 0 && strings.Contains(body.Messages[0].Content, "子代理会话")
+		isChild := len(body.Messages) > 0 && strings.Contains(body.Messages[0].Content, "你是子代理")
 		var names []string
 		for _, tl := range body.Tools {
 			names = append(names, tl.Function.Name)
@@ -312,8 +316,8 @@ func TestIT09_RootTokenHardCap(t *testing.T) {
 	a, db, pool := exploreAgent(t, m, x)
 	parent, _ := db.NewSession("p")
 	_, err := a.Run(context.Background(), parent.ID, "go", "", Callbacks{})
-	if err == nil || !budget.IsControl(err) {
-		t.Fatalf("expected budget control error, got %v", err)
+	if !errors.Is(err, budget.ErrDenied) {
+		t.Fatalf("expected token exhaustion, got %v", err)
 	}
 	if pn, _ := m.counts(); pn != 3 {
 		t.Fatalf("server saw %d requests, want 3 (300 tokens)", pn)
@@ -321,7 +325,7 @@ func TestIT09_RootTokenHardCap(t *testing.T) {
 	if err := (*pool).Invariant(); err != nil {
 		t.Fatal(err)
 	}
-	if _, e := (*pool).Parent().AdmitLLM(); e == nil {
+	if _, e := (*pool).Parent().AdmitRequest(context.Background()); e == nil {
 		t.Fatal("admission after root end")
 	}
 }
@@ -525,5 +529,45 @@ func TestIterationLimitOnlyWithoutBudget(t *testing.T) {
 				t.Fatalf("parent=%d child=%d out=%q err=%v", p, c, out, err)
 			}
 		})
+	}
+}
+
+// Multipart image messages share the same envelope as plain text.
+func (m *reqMsg) UnmarshalJSON(data []byte) error {
+	type plain reqMsg
+	var v struct {
+		*plain
+		Content json.RawMessage `json:"content"`
+	}
+	v.plain = (*plain)(m)
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if len(v.Content) == 0 {
+		return nil
+	}
+	if v.Content[0] != '[' {
+		return json.Unmarshal(v.Content, &m.Content)
+	}
+	var parts []struct{ Text string }
+	if err := json.Unmarshal(v.Content, &parts); err != nil {
+		return err
+	}
+	for _, part := range parts {
+		m.Content += part.Text
+	}
+	return nil
+}
+func TestRoleMockBadInput(t *testing.T) {
+	m := newRoleMock(t, nil, nil)
+	for _, raw := range []string{"{", "{}", `{"messages":[]}`, `{"messages":[{"role":"user","content":"ok"}]}`} {
+		resp, err := (&http.Client{Timeout: 3 * time.Second}).Post(m.srv.URL, "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if (resp.StatusCode == 200) != strings.Contains(raw, "ok") {
+			t.Fatal(resp.Status)
+		}
 	}
 }

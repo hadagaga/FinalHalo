@@ -12,6 +12,7 @@ import (
 
 	"github.com/hadagaga/FinalHalo/internal/agent"
 	"github.com/hadagaga/FinalHalo/internal/budget"
+	"github.com/hadagaga/FinalHalo/internal/prompt"
 	"github.com/hadagaga/FinalHalo/internal/store"
 )
 
@@ -39,11 +40,23 @@ func runTask(ctx context.Context, args []string, in io.Reader, out, diag io.Writ
 	fs := flag.NewFlagSet("finalhalo run", flag.ContinueOnError)
 	fs.SetOutput(diag)
 	path := fs.String("config", "", "配置文件路径")
+	promptsPath := fs.String("prompts", "", "本次运行覆盖内置提示词的 TOML 文件路径")
 	id := fs.Int64("session", 0, "恢复会话 ID，0 表示新建")
 	asJSON := fs.Bool("json", false, "输出单个 JSON 结果")
 	fs.Usage = func() {
 		fmt.Fprintln(diag, "用法: finalhalo run [选项] [任务文本]（省略文本时从 stdin 读取）")
+		fmt.Fprintln(diag)
+		fmt.Fprintln(diag, "选项:")
 		fs.PrintDefaults()
+		fmt.Fprintln(diag)
+		fmt.Fprintln(diag, "提示词覆盖文件 (--prompts) 为扁平 TOML，支持键: default, subagent, archive, notice。")
+		fmt.Fprintln(diag, "未填写或留空的键自动回退至个人库或内置默认提示词，且不写回数据库。")
+		fmt.Fprintln(diag)
+		fmt.Fprintln(diag, "退出码: 0=成功 1=运行失败 2=参数/配置无效 3=预算耗尽 4=超时 130=中断")
+		fmt.Fprintln(diag)
+		fmt.Fprintln(diag, "示例:")
+		fmt.Fprintln(diag, "  finalhalo run \"列出当前目录中的文件\"")
+		fmt.Fprintln(diag, "  finalhalo run --json --config batch.toml --prompts domain.toml < task.txt > result.json")
 	}
 	var r result
 	var snap budget.PoolSnapshot
@@ -56,10 +69,20 @@ func runTask(ctx context.Context, args []string, in io.Reader, out, diag io.Writ
 	case *id < 0 || fs.NArg() > 1:
 		err = fmt.Errorf("%w: 会话 ID 须非负，任务文本最多一个参数", errInput)
 	default:
+		var overrides prompt.Overrides
+		if *promptsPath != "" {
+			overrides, err = prompt.LoadOverridesFile(*promptsPath)
+			if err != nil {
+				err = fmt.Errorf("%w: %v", errInput, err)
+			}
+		}
 		var text string
-		text, err = taskText(ctx, fs.Args(), in)
+		if err == nil {
+			text, err = taskText(ctx, fs.Args(), in)
+		}
 		if err == nil {
 			err = withAgent(*path, func(a *agent.Agent, db *store.Store) error {
+				a.MergePrompts(overrides)
 				return r.execute(ctx, a, db, *id, text, &snap)
 			})
 		}

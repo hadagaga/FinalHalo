@@ -19,7 +19,7 @@ func TestInitWritesJSONLFileAndRespectsLevel(t *testing.T) {
 
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "nested", "audit.log")
-	if err := Init(Config{Level: "warn", Format: "json", File: logPath}); err != nil {
+	if err := Init(Config{Level: "warn", File: logPath}); err != nil {
 		t.Fatalf("Init 失败: %v", err)
 	}
 
@@ -64,7 +64,7 @@ func TestInitInvalidFileFallsBackGracefully(t *testing.T) {
 
 	dir := t.TempDir()
 	// 把已有目录路径当作文件打开，触发失败降级分支
-	if err := Init(Config{Level: "info", Format: "text", File: dir}); err == nil {
+	if err := Init(Config{Level: "info", File: dir}); err == nil {
 		t.Fatal("把目录作为日志文件路径时应返回错误")
 	}
 }
@@ -101,8 +101,7 @@ func TestPreviewAndTextStats(t *testing.T) {
 	}
 }
 
-func TestRedactAndSetRedactor(t *testing.T) {
-	t.Cleanup(func() { SetRedactor(nil) })
+func TestRedact(t *testing.T) {
 
 	sk := "sk-proj_abcdefghijklmnopqrstuvwxyz123456"
 	bearer := "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig=="
@@ -136,16 +135,23 @@ func TestRedactAndSetRedactor(t *testing.T) {
 	if !strings.Contains(logOut, "[REDACTED:api_key]") || !strings.Contains(logOut, "Bearer [REDACTED]") {
 		t.Fatalf("JSON 日志未应用脱敏占位符: %s", logOut)
 	}
+}
 
-	// 验证 SetRedactor 可热替换且传 nil 可恢复默认
-	SetRedactor(RedactorFunc(func(s string) string {
-		return strings.ReplaceAll(s, "CUSTOM_SECRET", "[CUSTOM_MASK]")
-	}))
-	if out := Redact("x=CUSTOM_SECRET"); out != "x=[CUSTOM_MASK]" {
-		t.Fatalf("自定义 Redactor 未生效: %q", out)
+func TestReinitDisablesFile(t *testing.T) {
+	t.Cleanup(func() { _ = Close(); SetLogger(nil) })
+	path := filepath.Join(t.TempDir(), "audit.log")
+	for _, disabled := range []string{"none", "-", ""} {
+		if err := Init(Config{File: path}); err != nil {
+			t.Fatal(err)
+		}
+		L("test").Info("before")
+		if err := Init(Config{File: disabled}); err != nil {
+			t.Fatal(err)
+		}
+		L("test").Error("after")
 	}
-	SetRedactor(nil)
-	if out := Redact(sk); out != "[REDACTED:api_key]" {
-		t.Fatalf("SetRedactor(nil) 未恢复默认脱敏: %q", out)
+	data, err := os.ReadFile(path)
+	if err != nil || bytes.Count(data, []byte("before")) != 3 || bytes.Contains(data, []byte("after")) {
+		t.Fatal(string(data), err)
 	}
 }

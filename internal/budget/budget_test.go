@@ -119,13 +119,13 @@ func TestParentReserveAndUnlimitedToolsAndRequests(t *testing.T) {
 	par.SettleTools(100)
 	// 请求数不设次数硬上限，只受 Token 限制
 	for i := 0; i < 10; i++ {
-		tk, err := par.AdmitLLM()
+		tk, err := par.AdmitRequest(context.Background())
 		if err != nil {
 			t.Fatalf("req %d: %v", i, err)
 		}
 		tk.Settle(Usage{Known: true, PromptTokens: 1000})
 	}
-	if _, err := par.AdmitLLM(); !errors.Is(err, ErrDenied) {
+	if _, err := par.AdmitRequest(context.Background()); !errors.Is(err, ErrDenied) {
 		t.Fatalf("parent token budget should be exhausted: %v", err)
 	}
 	_ = c
@@ -139,7 +139,7 @@ func TestParentReserveAndUnlimitedToolsAndRequests(t *testing.T) {
 func TestSettleOnceAndOvershoot(t *testing.T) {
 	p, _ := newTestPool(t, nil)
 	e, _ := p.Grant(Lease{1000, 60}, 1, 2)
-	tk, _ := e.AdmitLLM()
+	tk, _ := e.AdmitRequest(context.Background())
 	tk.Settle(Usage{Known: true, PromptTokens: 1200, CompletionTokens: 300})
 	tk.Settle(Usage{Known: true, PromptTokens: 999}) // 幂等
 	s := e.Snapshot()
@@ -163,7 +163,7 @@ func TestExtendWithdrawResume(t *testing.T) {
 	if _, err := e.Extend(1, Lease{100, 0}); !errors.Is(err, ErrStaleVersion) {
 		t.Fatalf("stale: %v", err)
 	}
-	tk, _ := e.AdmitLLM()
+	tk, _ := e.AdmitRequest(context.Background())
 	ws, err := e.Withdraw(2)
 	if err != nil || ws.TokenRemaining != 0 || ws.ReqInflight != 1 {
 		t.Fatalf("%+v %v", ws, err)
@@ -176,7 +176,7 @@ func TestExtendWithdrawResume(t *testing.T) {
 		t.Fatal(s)
 	}
 	inv(t, p)
-	if _, err := e.AdmitLLM(); !errors.Is(err, ErrNeedWait) {
+	if _, err := e.AdmitRequest(context.Background()); !errors.Is(err, ErrNeedWait) {
 		t.Fatalf("after withdraw: %v", err)
 	}
 	rs, err := e.Resume(ws.Version, Lease{2000, 20})
@@ -187,7 +187,7 @@ func TestExtendWithdrawResume(t *testing.T) {
 	if _, err := e.Extend(rs.Version, Lease{100, 5}); !errors.Is(err, ErrBadState) {
 		t.Fatalf("extend after expiry: %v", err)
 	}
-	if _, err := e.AdmitLLM(); !errors.Is(err, ErrNeedWait) {
+	if _, err := e.AdmitRequest(context.Background()); !errors.Is(err, ErrNeedWait) {
 		t.Fatal("admit after lease expiry")
 	}
 	inv(t, p)
@@ -200,10 +200,10 @@ func TestRootDeadline(t *testing.T) {
 		t.Fatal("lease beyond deadline")
 	}
 	clk.Add(10 * time.Minute)
-	if _, err := e.AdmitLLM(); !errors.Is(err, ErrRootDeadline) {
+	if _, err := e.AdmitRequest(context.Background()); !errors.Is(err, ErrRootDeadline) {
 		t.Fatalf("%v", err)
 	}
-	if _, err := p.Parent().AdmitLLM(); !errors.Is(err, ErrRootDeadline) {
+	if _, err := p.Parent().AdmitRequest(context.Background()); !errors.Is(err, ErrRootDeadline) {
 		t.Fatalf("parent %v", err)
 	}
 	if _, err := p.Grant(Lease{100, 1}, 1, 3); !errors.Is(err, ErrRootDeadline) {
@@ -232,8 +232,8 @@ func TestGate_ParkAndResume(t *testing.T) {
 	p, _ := newTestPool(t, nil)
 	e, _ := p.Grant(Lease{1000, 60}, 1, 2)
 	var parked atomic.Int32
-	e.SetHooks(nil, func(Snapshot, string) { parked.Add(1) }, nil)
-	tk, _ := e.AdmitLLM()
+	e.SetHooks(nil, func(Snapshot, string) { parked.Add(1) })
+	tk, _ := e.AdmitRequest(context.Background())
 	tk.Settle(Usage{Known: true, PromptTokens: 1000})
 	done := make(chan error, 1)
 	go func() { done <- e.Gate(context.Background()) }()
@@ -263,7 +263,7 @@ func TestGate_ParkAndResume(t *testing.T) {
 func TestGate_CloseReleasesWaiters(t *testing.T) {
 	p, _ := newTestPool(t, nil)
 	e, _ := p.Grant(Lease{1000, 60}, 1, 2)
-	tk, _ := e.AdmitLLM()
+	tk, _ := e.AdmitRequest(context.Background())
 	tk.Settle(Usage{Known: true, PromptTokens: 1000})
 	done := make(chan error, 1)
 	go func() { done <- e.Gate(context.Background()) }()
@@ -286,7 +286,7 @@ func TestLowWaterOncePerVersion(t *testing.T) {
 	n := 0
 	e.SetLowHook(func() { n++ })
 	for i := 0; i < 3; i++ {
-		tk, _ := e.AdmitLLM()
+		tk, _ := e.AdmitRequest(context.Background())
 		tk.Settle(Usage{Known: true, PromptTokens: 400})
 	}
 	if n != 1 {
@@ -306,7 +306,7 @@ func TestConcurrentStressConservation(t *testing.T) {
 		go func(e *Exec) {
 			defer wg.Done()
 			for j := 0; j < 30; j++ {
-				if tk, err := e.AdmitLLM(); err == nil {
+				if tk, err := e.AdmitRequest(context.Background()); err == nil {
 					tk.Settle(Usage{Known: true, PromptTokens: 200})
 				}
 				if n, _ := e.AdmitTools(2); n > 0 {
@@ -340,7 +340,7 @@ func TestExtendLowWaterUsesRemainingBalance(t *testing.T) {
 	e.SetLowHook(func() { notices++ })
 	spend := func(n int) {
 		t.Helper()
-		tk, err := e.AdmitLLM()
+		tk, err := e.AdmitRequest(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -398,13 +398,13 @@ func TestPromptSnapshot(t *testing.T) {
 		}
 	}
 	check(pool.Parent().PromptSnapshot(), "剩余预算：500+200/1000 Token", "剩余墙钟：60s", "2026-12-14T10:00:00Z", "child-1：300/300 Token 60s")
-	ticket, err := child.AdmitLLM()
+	ticket, err := child.AdmitRequest(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ticket.Settle(Usage{Known: true, PromptTokens: 300})
 	waitCtx, cancel := context.WithCancel(context.Background())
-	child.SetHooks(nil, func(Snapshot, string) { cancel() }, nil)
+	child.SetHooks(nil, func(Snapshot, string) { cancel() })
 	_ = child.Gate(waitCtx)
 	check(pool.Parent().PromptSnapshot(), "等待续租", "剩余预算：500+200/1000 Token")
 	own := child.PromptSnapshot()
@@ -427,6 +427,48 @@ func TestPromptSnapshot(t *testing.T) {
 	check(pool.Parent().PromptSnapshot(), "剩余墙钟：0s")
 }
 
+func TestRemainingRatio(t *testing.T) {
+	var nilExec *Exec
+	if r := nilExec.RemainingRatio(); r != 1 {
+		t.Fatalf("nil exec ratio = %v, want 1", r)
+	}
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	pool, err := NewPool(Limits{Tokens: 1000, ParentTokenReserve: 200, Duration: 100 * time.Second, MaxLeaseSeconds: 100, MaxExecs: 2}, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	parent := pool.Parent()
+	if r := parent.RemainingRatio(); r != 1 {
+		t.Fatalf("initial parent ratio = %v, want 1", r)
+	}
+	now = now.Add(30 * time.Second)
+	if r := parent.RemainingRatio(); r < 0.69 || r > 0.71 {
+		t.Fatalf("parent time ratio = %v, want ~0.70", r)
+	}
+	child, err := pool.Grant(Lease{Tokens: 400, Seconds: 40}, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := child.RemainingRatio(); r != 1 {
+		t.Fatalf("initial child ratio = %v, want 1", r)
+	}
+	tk, err := child.AdmitRequest(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk.Settle(Usage{Known: true, PromptTokens: 300})
+	// Token ratio = 100/400 = 0.25, time ratio = 1.0 -> min = 0.25
+	if r := child.RemainingRatio(); r < 0.24 || r > 0.26 {
+		t.Fatalf("child token-bound ratio = %v, want ~0.25", r)
+	}
+	now = now.Add(35 * time.Second)
+	// Time ratio = 5/40 = 0.125 < token ratio 0.25 -> min = 0.125
+	if r := child.RemainingRatio(); r < 0.12 || r > 0.13 {
+		t.Fatalf("child time-bound ratio = %v, want ~0.125", r)
+	}
+}
+
 func TestInflightRefund(t *testing.T) {
 	for _, op := range []string{"expiry", "withdraw", "cancel", "finish"} {
 		t.Run(op, func(t *testing.T) {
@@ -436,7 +478,7 @@ func TestInflightRefund(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			tk, err := e.AdmitLLM()
+			tk, err := e.AdmitRequest(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}

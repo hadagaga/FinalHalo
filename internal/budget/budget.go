@@ -27,12 +27,6 @@ var (
 	ErrInvalid      = errors.New("INVALID: 非法参数")
 )
 
-// IsControl 判断 err 是否属于预算控制类结果（非模型/网络故障，不应计入压缩熔断）。
-func IsControl(err error) bool {
-	return errors.Is(err, ErrDenied) || errors.Is(err, ErrNeedWait) ||
-		errors.Is(err, ErrRootDeadline) || errors.Is(err, ErrCanceled)
-}
-
 // 执行状态。
 const (
 	StateRunning    = "running"
@@ -160,22 +154,25 @@ type Exec struct {
 	Kind string // "parent" | "child"
 
 	// 以下字段由 pool.mu 保护。
-	state                     string
-	version                   int
-	tokL                      int64 // 剩余已授权 Token（父为专属预留）
-	tokLeaseTotal             int64 // 当前租约累计获授 Token；续租时重置
-	tokU                      int64 // 累计已消耗 Token
-	tokLowThreshold           int64 // 低水位阈值（最近授权或追加后剩余额度的 20%）
-	reqI, toolI               int
-	reqU, toolU               int
-	leaseUntil                time.Time
-	withdrawn                 bool
-	usage                     Usage
-	unknown                   int
-	wake                      chan struct{}
-	cancel                    context.CancelFunc
-	onPark                    func(snap Snapshot, reason string)
-	onTerminal                func(state string)
+	lastPrompt, window  int
+	state               string
+	version             int
+	tokL                int64 // 剩余已授权 Token（父为专属预留）
+	tokLeaseTotal       int64 // 当前租约累计获授 Token；续租时重置
+	tokU                int64 // 累计已消耗 Token
+	tokLowThreshold     int64 // 低水位阈值（最近授权或追加后剩余额度的 20%）
+	reqI, toolI         int
+	reqU, toolU         int
+	leaseUntil          time.Time
+	leaseDur            time.Duration
+	withdrawn           bool
+	graceful, finalUsed bool
+	usage               Usage
+	unknown             int
+	wake                chan struct{}
+	cancel              context.CancelFunc
+	onPark              func(snap Snapshot, reason string)
+
 	lowNotified               int
 	lowPending                bool
 	onLow                     func()
@@ -299,7 +296,8 @@ func (p *Pool) Grant(l Lease, parentSession, subSession int64) (*Exec, error) {
 		tokL: l.Tokens, tokLeaseTotal: l.Tokens, tokLowThreshold: l.Tokens / 5, wake: make(chan struct{}),
 		ParentSession: parentSession, SubSession: subSession,
 	}
-	e.leaseUntil = p.capUntilLocked(p.now().Add(time.Duration(l.Seconds) * time.Second))
+	e.leaseDur = time.Duration(l.Seconds) * time.Second
+	e.leaseUntil = p.capUntilLocked(p.now().Add(e.leaseDur))
 	p.execs[e.ID] = e
 	p.order = append(p.order, e.ID)
 	return e, nil
@@ -325,10 +323,10 @@ func (p *Pool) List() []*Exec {
 	return out
 }
 
-// SetHooks 注册回调（park / 终态）与取消句柄。
-func (e *Exec) SetHooks(cancel context.CancelFunc, onPark func(snap Snapshot, reason string), onTerminal func(state string)) {
+// SetHooks 注册挂起回调与取消句柄。
+func (e *Exec) SetHooks(cancel context.CancelFunc, onPark func(snap Snapshot, reason string)) {
 	e.pool.mu.Lock()
-	e.cancel, e.onPark, e.onTerminal = cancel, onPark, onTerminal
+	e.cancel, e.onPark = cancel, onPark
 	e.pool.mu.Unlock()
 }
 
@@ -362,7 +360,7 @@ func (e *Exec) extendLocked(ver int, d Lease) (Snapshot, error) {
 	if p.closed {
 		return Snapshot{}, ErrCanceled
 	}
-	if e.terminalLocked() {
+	if e.graceful || e.terminalLocked() {
 		return Snapshot{}, ErrBadState
 	}
 	if e.version != ver {
@@ -382,7 +380,9 @@ func (e *Exec) extendLocked(ver int, d Lease) (Snapshot, error) {
 	e.tokLeaseTotal += d.Tokens
 	e.tokLowThreshold = e.tokL / 5
 	if d.Seconds > 0 {
-		e.leaseUntil = p.capUntilLocked(e.leaseUntil.Add(time.Duration(d.Seconds) * time.Second))
+		add := time.Duration(d.Seconds) * time.Second
+		e.leaseDur += add
+		e.leaseUntil = p.capUntilLocked(e.leaseUntil.Add(add))
 	}
 	e.version++
 	return e.snapshotLocked(), nil
@@ -393,7 +393,7 @@ func (e *Exec) Withdraw(ver int) (Snapshot, error) {
 	p := e.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e.terminalLocked() || p.closed {
+	if e.graceful || e.terminalLocked() || p.closed {
 		return Snapshot{}, ErrBadState
 	}
 	if e.version != ver {
@@ -418,7 +418,7 @@ func (e *Exec) Resume(ver int, l Lease) (Snapshot, error) {
 		return Snapshot{}, ErrCanceled
 	}
 	e.normalizeLocked()
-	if e.terminalLocked() {
+	if e.graceful || e.terminalLocked() {
 		return Snapshot{}, ErrBadState
 	}
 	if e.version != ver {
@@ -437,12 +437,38 @@ func (e *Exec) Resume(ver int, l Lease) (Snapshot, error) {
 	e.tokL += l.Tokens
 	e.tokLeaseTotal = l.Tokens
 	e.tokLowThreshold = e.tokL / 5
-	e.leaseUntil = p.capUntilLocked(p.now().Add(time.Duration(l.Seconds) * time.Second))
+	e.leaseDur = time.Duration(l.Seconds) * time.Second
+	e.leaseUntil = p.capUntilLocked(p.now().Add(e.leaseDur))
 	e.withdrawn = false
 	e.version++
 	e.state = StateRunning
 	e.broadcastLocked()
 	return e.snapshotLocked(), nil
+}
+
+// RequestGraceful stops new work at admission. Existing work settles normally.
+// Force cancellation remains available with the returned lease version.
+func (e *Exec) RequestGraceful(ver int) (Snapshot, error) {
+	p := e.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ver != e.version {
+		return Snapshot{}, ErrStaleVersion
+	}
+	if e.Kind != "child" || e.graceful || e.withdrawn || e.state != StateRunning || p.closed || e.tokL <= 0 || !p.now().Before(e.leaseUntil) {
+		return Snapshot{}, ErrBadState
+	}
+	e.graceful = true
+	e.version++
+	e.broadcastLocked()
+	return e.snapshotLocked(), nil
+}
+
+type handoffKey struct{}
+
+// WithHandoff marks the one final, tool-free child completion.
+func WithHandoff(ctx context.Context) context.Context {
+	return context.WithValue(ctx, handoffKey{}, true)
 }
 
 // Cancel 终止执行（不可续接）。未用 Token 返还。
@@ -460,13 +486,9 @@ func (e *Exec) Cancel(ver int) (Snapshot, error) {
 	cancel := e.cancel
 	e.terminateLocked(StateCanceled)
 	snap := e.snapshotLocked()
-	hook := e.onTerminal
 	p.mu.Unlock()
 	if cancel != nil {
 		cancel()
-	}
-	if hook != nil {
-		hook(StateCanceled)
 	}
 	return snap, nil
 }
@@ -482,19 +504,11 @@ func (e *Exec) terminateLocked(state string) {
 func (e *Exec) Finish(state string) Snapshot {
 	p := e.pool
 	p.mu.Lock()
-	if e.terminalLocked() {
-		s := e.snapshotLocked()
-		p.mu.Unlock()
-		return s
+	defer p.mu.Unlock()
+	if !e.terminalLocked() {
+		e.terminateLocked(state)
 	}
-	e.terminateLocked(state)
-	s := e.snapshotLocked()
-	hook := e.onTerminal
-	p.mu.Unlock()
-	if hook != nil {
-		hook(state)
-	}
-	return s
+	return e.snapshotLocked()
 }
 
 // --- 准入与结算 ---
@@ -523,8 +537,8 @@ type Ticket struct {
 	mu      sync.Mutex
 }
 
-// AdmitLLM 在真实请求发出前检查 Token 余额与时间期限（不限制请求次数）。
-func (e *Exec) AdmitLLM() (*Ticket, error) {
+// AdmitRequest serializes admission with lease updates and graceful cancellation.
+func (e *Exec) AdmitRequest(ctx context.Context) (*Ticket, error) {
 	p := e.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -539,6 +553,12 @@ func (e *Exec) AdmitLLM() (*Ticket, error) {
 		if e.tokL <= 0 {
 			return nil, ErrNeedWait
 		}
+	}
+	if e.graceful {
+		if ctx.Value(handoffKey{}) != true || e.finalUsed {
+			return nil, ErrNeedWait
+		}
+		e.finalUsed = true
 	}
 	e.reqI++
 	p.reqI++
@@ -555,6 +575,9 @@ func (e *Exec) AdmitTools(n int) (int, error) {
 	defer p.mu.Unlock()
 	if err := e.admitCheckLocked(); err != nil {
 		return 0, err
+	}
+	if e.graceful {
+		return 0, ErrCanceled
 	}
 	e.toolI += n
 	p.toolI += n
@@ -613,34 +636,14 @@ func (t *Ticket) Settle(u Usage) {
 		// 从剩余额度扣减；若单次在途请求超出剩余额度，记录 overshoot 并将余额归零。
 		rem := cost
 		if e.Kind == "parent" {
-			if p.tokF >= rem {
-				p.tokF -= rem
-				rem = 0
-			} else {
-				rem -= p.tokF
-				p.tokF = 0
-			}
-			if rem > 0 {
-				if p.parent.tokL >= rem {
-					p.parent.tokL -= rem
-					rem = 0
-				} else {
-					rem -= p.parent.tokL
-					p.parent.tokL = 0
-				}
-			}
-		} else {
-			if e.tokL >= rem {
-				e.tokL -= rem
-				rem = 0
-			} else {
-				rem -= e.tokL
-				e.tokL = 0
-			}
+			// 父执行优先使用未分配额度，再使用自身预留。
+			used := min(rem, p.tokF)
+			p.tokF -= used
+			rem -= used
 		}
-		if rem > 0 {
-			p.overshoot += rem
-		}
+		used := min(rem, e.tokL)
+		e.tokL -= used
+		p.overshoot += rem - used
 		if e.Kind == "child" && e.onLow != nil && e.lowNotified != e.version && e.tokL <= e.tokLowThreshold {
 			e.lowNotified = e.version
 			e.lowPending = true
@@ -689,6 +692,10 @@ func (e *Exec) Gate(ctx context.Context) error {
 			}
 			return nil
 		}
+		if e.graceful {
+			p.mu.Unlock()
+			return nil // never park a requested handoff
+		}
 		e.normalizeLocked()
 		draining := e.state == StateDraining && (e.reqI > 0 || e.toolI > 0)
 		needWait := draining || e.state == StateBudgetWait
@@ -723,19 +730,28 @@ func (e *Exec) Gate(ctx context.Context) error {
 // --- 快照与关闭 ---
 
 // Snapshot 状态快照（对外返回真实数值）。
+// RecordWorkContext excludes summary requests and clears stale data on missing usage.
+func (e *Exec) RecordWorkContext(tokens, window int) {
+	e.pool.mu.Lock()
+	defer e.pool.mu.Unlock()
+	e.lastPrompt, e.window = tokens, window
+}
+
 type Snapshot struct {
-	ExecutionID    string
-	State          string
-	Version        int
-	TokenRemaining int64
-	TokenUsed      int64
-	ReqInflight    int
-	ToolInflight   int
-	ReqUsed        int
-	ToolUsed       int
-	LeaseUntil     time.Time
-	Usage          Usage
-	UnknownReqs    int
+	LastPrompt, Window int
+	ExecutionID        string
+	Graceful           bool
+	State              string
+	Version            int
+	TokenRemaining     int64
+	TokenUsed          int64
+	ReqInflight        int
+	ToolInflight       int
+	ReqUsed            int
+	ToolUsed           int
+	LeaseUntil         time.Time
+	Usage              Usage
+	UnknownReqs        int
 }
 
 func (e *Exec) snapshotLocked() Snapshot {
@@ -744,7 +760,7 @@ func (e *Exec) snapshotLocked() Snapshot {
 		available = 0
 	}
 	return Snapshot{
-		ExecutionID: e.ID, State: e.state, Version: e.version,
+		LastPrompt: e.lastPrompt, Window: e.window, ExecutionID: e.ID, State: e.state, Version: e.version, Graceful: e.graceful,
 		TokenRemaining: available, TokenUsed: e.tokU,
 		ReqInflight: e.reqI, ToolInflight: e.toolI,
 		ReqUsed: e.reqU, ToolUsed: e.toolU,
@@ -853,28 +869,17 @@ func (p *Pool) Close() {
 	p.closed = true
 	close(p.done)
 	var cancels []context.CancelFunc
-	type term struct {
-		fn    func(string)
-		state string
-	}
-	var terms []term
 	for _, e := range p.execs {
 		if !e.terminalLocked() {
 			if e.cancel != nil {
 				cancels = append(cancels, e.cancel)
 			}
 			e.terminateLocked(StateCanceled)
-			if e.onTerminal != nil {
-				terms = append(terms, term{e.onTerminal, StateCanceled})
-			}
 		}
 	}
 	p.mu.Unlock()
 	for _, c := range cancels {
 		c()
-	}
-	for _, t := range terms {
-		t.fn(t.state)
 	}
 }
 
@@ -900,6 +905,39 @@ func FromContext(ctx context.Context) *Exec {
 
 // Pool 返回所属账本。
 func (e *Exec) Pool() *Pool { return e.pool }
+
+// RemainingRatio 返回当前执行者剩余额度比例（Token 占比与墙钟占比取较小值，范围 [0, 1]）。
+// 父、子执行者统一计算，不改变状态；无预算时返回 1。
+func (e *Exec) RemainingRatio() float64 {
+	if e == nil || e.pool == nil {
+		return 1
+	}
+	p := e.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	ratio := 1.0
+	if e.Kind == "parent" {
+		if p.lim.Tokens > 0 {
+			ratio = min(ratio, max(0, float64(p.tokF+p.parent.tokL)/float64(p.lim.Tokens)))
+		}
+		if p.lim.Duration > 0 {
+			ratio = min(ratio, float64(max(p.deadline.Sub(now), 0))/float64(p.lim.Duration))
+		}
+		return ratio
+	}
+	if e.tokLeaseTotal > 0 {
+		ratio = min(ratio, max(0, float64(e.tokL)/float64(e.tokLeaseTotal)))
+	}
+	if e.leaseDur > 0 {
+		until := e.leaseUntil
+		if p.deadline.Before(until) {
+			until = p.deadline
+		}
+		ratio = min(ratio, float64(max(until.Sub(now), 0))/float64(e.leaseDur))
+	}
+	return ratio
+}
 
 // PromptSnapshot 在同一账本锁内采样时间、根余额和执行者租约，供 agent(op=budget) 按需查询。
 // 不改变执行状态；等待和续租仍由 Gate/Resume 管理。

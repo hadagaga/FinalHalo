@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/hadagaga/FinalHalo/internal/budget"
 	"github.com/hadagaga/FinalHalo/internal/logging"
@@ -32,7 +33,7 @@ type SubagentEvent struct {
 	LogPath       string
 	Err           string
 
-	// 动态探索模式字段（旧模式为空）。
+	// 根任务、执行者与租约标识。
 	RootID       string
 	ExecutionID  string
 	LeaseVersion int
@@ -86,12 +87,13 @@ func subagentRunnerOf(ctx context.Context) SubagentRunner {
 }
 
 type subagentRecord struct {
-	mu       sync.Mutex
-	logMu    sync.Mutex
-	event    SubagentEvent
-	doneCh   chan struct{}
-	doneOnce sync.Once
-	progress atomic.Int64
+	mu                sync.Mutex
+	logMu             sync.Mutex
+	event             SubagentEvent
+	doneCh            chan struct{}
+	doneOnce          sync.Once
+	progress          atomic.Int64
+	started, finished time.Time
 
 	// 动态探索模式：所属根、执行者、槽位所有权。
 	rootID   string
@@ -102,7 +104,7 @@ type subagentRecord struct {
 }
 
 func newSubagentRecord(parentSID, subSID int64, logPath string) *subagentRecord {
-	return &subagentRecord{
+	return &subagentRecord{started: time.Now(),
 		event: SubagentEvent{
 			SubSession:    subSID,
 			ParentSession: parentSID,
@@ -130,6 +132,7 @@ func (r *subagentRecord) recordProgress(line string) {
 func (r *subagentRecord) finish(status, errMsg string) {
 	r.doneOnce.Do(func() {
 		r.mu.Lock()
+		r.finished = time.Now()
 		r.event.Status = status
 		r.event.Err = logging.Redact(errMsg)
 		ev := r.event
@@ -238,14 +241,10 @@ func appendSubagentLog(path, text string) {
 	_ = f.Close()
 }
 
-func registerSubagent(subSID int64, rec, previous *subagentRecord) bool {
+func registerSubagent(subSID int64, rec *subagentRecord) bool {
 	subagentMu.Lock()
 	defer subagentMu.Unlock()
-	current := subagentByID[subSID]
-	if previous != nil && current != previous {
-		return false
-	}
-	if current != nil {
+	if current := subagentByID[subSID]; current != nil {
 		select {
 		case <-current.doneCh:
 		default:

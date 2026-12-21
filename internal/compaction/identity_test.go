@@ -26,7 +26,7 @@ func TestPersistentTailIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := New(Config{KeepRecent: 2})
-	result, _ := c.autoCompact(t.Context(), msgs, 0, localTokens(msgs), "auto")
+	result, _ := c.autoCompact(msgs, 0, localTokens(msgs))
 	if !result.Fired || len(result.Added) != 1 {
 		t.Fatal(result.Fired)
 	}
