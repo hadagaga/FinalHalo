@@ -71,7 +71,7 @@ func TestRouterJSONAndBM25Fallback(t *testing.T) {
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("expected empty hits, got %+v err=%v", empty, err)
 	}
-	bm := SearchBM25(list, "文件包含", 3)
+	bm := SearchBM25(list, "LFI inclusion", 3)
 	if len(bm) == 0 || bm[0].Name != "php-file-audit" || bm[0].Source != "bm25" {
 		t.Fatalf("unexpected BM25 hits: %+v", bm)
 	}

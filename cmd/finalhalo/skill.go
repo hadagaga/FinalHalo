@@ -150,7 +150,7 @@ func runSkillSearch(ctx context.Context, args []string, stdout, stderr io.Writer
 	skillsDir := fs.String("skills-dir", defaultSkillsDir(), "技能目录路径")
 	catalogPath := fs.String("catalog", os.Getenv("SKILL_SEARCH_CATALOG"), "catalog.json 路径")
 	top := fs.Int("top", 5, "返回条数")
-	localOnly := fs.Bool("local", false, "仅使用本地双语 BM25")
+	localOnly := fs.Bool("local", false, "仅使用本地 BM25")
 	asJSON := fs.Bool("json", false, "JSON 输出")
 	cfgFlag := fs.String("config", "", "配置文件路径")
 	if err := fs.Parse(args); err != nil {

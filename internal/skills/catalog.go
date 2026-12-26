@@ -1,4 +1,4 @@
-// Package skills 提供本地 Agent Skills 的离线目录加载、双语 BM25 检索与 Chat 路由提示词组装。
+// Package skills 提供本地 Agent Skills 的离线目录加载、BM25 检索与 Chat 路由提示词组装。
 // 零第三方依赖；优先读取 catalog.json，其次 registry.yaml，最后直接扫描 SKILL.md。
 package skills
 
