@@ -1,0 +1,53 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*"
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Verify
+        run: |
+          go vet ./...
+          go test -race ./...
+      - name: Build archives and checksums
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          COMMIT=$(git rev-parse --short HEAD)
+          LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}"
+          OUT="dist"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE="${OUT}/finalhalo-${VERSION}-${GOOS}-${GOARCH}"
+            mkdir -p "$STAGE"
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "$LDFLAGS" -o "${STAGE}/finalhalo" ./cmd/finalhalo
+            cp README.md README_zh.md LICENSE config.toml.example "$STAGE/"
+            tar -C "$OUT" -czf "${STAGE}.tar.gz" "finalhalo-${VERSION}-${GOOS}-${GOARCH}"
+            rm -rf "$STAGE"
+          done
+          (cd "$OUT" && sha256sum finalhalo-*.tar.gz > checksums.txt)
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          PRERELEASE=""
+          case "$VERSION" in
+            *alpha*|*beta*|*rc*) PRERELEASE="--prerelease" ;;
+          esac
+          gh release create "$VERSION" dist/finalhalo-*.tar.gz dist/checksums.txt \
+            --title "FinalHalo ${VERSION}" \
+            --generate-notes \
+            $PRERELEASE

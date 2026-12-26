@@ -159,15 +159,18 @@ See [`config.toml.example`](config.toml.example) for full inline comments.
 
 ```text
 .
-├── cmd/finalhalo/        # Entrypoint (interactive TUI & `run` CLI)
+├── cmd/finalhalo/        # Entrypoint (interactive TUI, `run`, `serve`, and `skill` CLIs)
 ├── internal/
-│   ├── agent/            # Core agent loop, history readback & summary handoff
+│   ├── agent/            # Core agent loop, bootstrap, history readback & summary handoff
+│   ├── api/              # HTTP JSON API & SSE event stream server (`serve`)
 │   ├── budget/           # Deterministic token/wall-clock pool & subagent leases
 │   ├── compaction/       # Capacity-only MicroCompact & AutoCompact archival
 │   ├── config/           # TOML + env config loader
+│   ├── infra/            # Run lifecycle, safe-boundary pause/resume & audit engine
 │   ├── llm/              # OpenAI-compatible streaming client & usage tracking
 │   ├── logging/          # Structured JSONL audit logger with redaction
 │   ├── prompt/           # Minimal system prompts & profiles
+│   ├── skills/           # Local skill catalog loader & LLM router prompt builder
 │   ├── store/            # Pure-Go SQLite session & message persistence
 │   └── tools/            # Built-in tools (bash, python3, file I/O, subagent control)
 ├── tui/                  # Bubble Tea v2 terminal UI & context audit modal

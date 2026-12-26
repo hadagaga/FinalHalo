@@ -1,0 +1,22 @@
+name: Feature Request
+description: Propose a capability or improvement for FinalHalo
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What concrete limitation are you hitting?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Approach
+      description: Keep the thin-harness principle in mind (avoid heavy state machines or unnecessary abstraction).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered

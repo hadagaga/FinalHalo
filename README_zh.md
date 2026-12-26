@@ -159,15 +159,18 @@ export FINALHALO_API_KEY="sk-..."
 
 ```text
 .
-├── cmd/finalhalo/        # 主程序入口（交互式 TUI 与 `run` 非交互子命令）
+├── cmd/finalhalo/        # 主程序入口（交互式 TUI、`run`、`serve` 与 `skill` 子命令）
 ├── internal/
-│   ├── agent/            # Agent 主循环、历史回读与交接摘要
+│   ├── agent/            # Agent 主循环、启动快照、历史回读与交接摘要
+│   ├── api/              # HTTP JSON API 与 SSE 事件流服务（`serve`）
 │   ├── budget/           # 动态 Token/墙钟预算池与子代理租约管理
 │   ├── compaction/       # 容量驱动 MicroCompact 与 AutoCompact 归档
 │   ├── config/           # TOML 与环境变量配置加载
+│   ├── infra/            # 运行生命周期、安全边界暂停/恢复与审计引擎
 │   ├── llm/              # OpenAI 兼容流式客户端与用量统计
 │   ├── logging/          # 自动脱敏 JSONL 审计日志
 │   ├── prompt/           # 极简系统提示词与模式定义
+│   ├── skills/           # 本地技能目录加载与 LLM 路由提示词组装
 │   ├── store/            # 纯 Go SQLite 会话与消息存储
 │   └── tools/            # 内置工具集（bash、python3、文件读写、子代理控制）
 ├── tui/                  # Bubble Tea v2 终端交互界面与上下文审计弹窗

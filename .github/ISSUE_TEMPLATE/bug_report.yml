@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in FinalHalo
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Please remove all API keys, `FINALHALO_DB_KEY` values, and private data before submitting.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: What happened vs. what you expected?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Minimal command, config snippet (redacted), or steps to reproduce.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: FinalHalo Version
+      placeholder: "Output of `finalhalo --version`"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "OS/arch, Go version (if built from source), API provider/model"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs / Output
+      render: text
