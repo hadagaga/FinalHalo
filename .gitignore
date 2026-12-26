@@ -20,7 +20,6 @@ experiments/
 
 # 本地文档目录（不入库）
 docs/
-INFRA_CHECKLIST.md
 
 # 本地环境变量与 AI 工具配置
 .env
