@@ -76,34 +76,21 @@ func (a *Agent) skill(ctx context.Context, sessionID int64, call llm.ToolCall) t
 		} else if top > skillMaxTop {
 			top = skillMaxTop
 		}
-		var (
-			hits     []skills.Hit
-			fallback bool
-			fbReason string
-		)
-		if a.llm != nil {
-			raw, err := skills.RequestRoute(ctx, a.llm, cat.Skills, q, top)
-			if err != nil {
-				if ctx.Err() != nil {
-					return tools.Failure("skill", "CANCELED: 任务已取消或超时")
-				}
-				fallback = true
-				fbReason = logging.Preview(err.Error(), 120)
-			} else if parsed, perr := skills.ParseRouterJSON(raw, cat.Skills, top); perr != nil {
-				fallback = true
-				fbReason = logging.Preview(perr.Error(), 120)
-			} else {
-				hits = parsed
+		if a.llm == nil {
+			return tools.Failure("skill", "LLM 不可用，无法执行技能语义检索")
+		}
+		raw, err := skills.RequestRoute(ctx, a.llm, cat.Skills, q, top)
+		if err != nil {
+			if ctx.Err() != nil {
+				return tools.Failure("skill", "CANCELED: 任务已取消或超时")
 			}
-		} else {
-			fallback = true
-			fbReason = "llm_unavailable"
+			return tools.Failure("skill", fmt.Sprintf("技能路由请求失败: %s", logging.Preview(err.Error(), 120)))
 		}
-		if fallback {
-			logging.FromContext(ctx, "agent").Warn("技能路由降级为本地 BM25", "event", "skills.search_fallback", "reason", fbReason)
-			hits = skills.SearchBM25(cat.Skills, q, top)
+		hits, err := skills.ParseRouterJSON(raw, cat.Skills, top)
+		if err != nil {
+			return tools.Failure("skill", fmt.Sprintf("技能路由响应无效: %s", logging.Preview(err.Error(), 120)))
 		}
-		return formatSkillHits(cat, hits, fallback).LimitOutput()
+		return formatSkillHits(cat, hits).LimitOutput()
 
 	case "list":
 		list := cat.FilterByCategory(in.Category)
@@ -135,15 +122,11 @@ func (a *Agent) skill(ctx context.Context, sessionID int64, call llm.ToolCall) t
 	}
 }
 
-func formatSkillHits(cat *skills.Catalog, hits []skills.Hit, fallback bool) tools.Result {
-	var b strings.Builder
-	if fallback {
-		b.WriteString("[source=bm25 fallback]\n")
-	}
+func formatSkillHits(cat *skills.Catalog, hits []skills.Hit) tools.Result {
 	if len(hits) == 0 {
-		b.WriteString("未找到相关技能（精确标识符可改用 bash + rg/grep 搜技能目录）。")
-		return tools.Result{Output: b.String()}
+		return tools.Result{Output: "未找到相关技能（精确标识符可改用 bash + rg/grep 搜技能目录）。"}
 	}
+	var b strings.Builder
 	b.WriteString("（用 read_file 读取对应 SKILL.md，正文相对路径按该文件所在目录解析）\n")
 	for i, h := range hits {
 		cats := ""
@@ -151,9 +134,7 @@ func formatSkillHits(cat *skills.Catalog, hits []skills.Hit, fallback bool) tool
 			cats = " [" + strings.Join(h.Categories, ",") + "]"
 		}
 		meta := ""
-		if h.Source == "bm25" {
-			meta = fmt.Sprintf("  score=%.3f", h.Score)
-		} else if h.Reason != "" {
+		if h.Reason != "" {
 			meta = "  (" + h.Reason + ")"
 		}
 		sk := skills.Skill{Name: h.Name, Path: h.Path}

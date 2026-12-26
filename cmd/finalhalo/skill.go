@@ -40,7 +40,7 @@ func runSkillCLI(ctx context.Context, args []string, stdout, stderr io.Writer) i
 func printSkillHelp(w io.Writer) {
 	fmt.Fprint(w, `用法:
   finalhalo skill index  [--registry PATH] [--skills-dir PATH] [--out PATH] [--include-headings] [--max-desc 180]
-  finalhalo skill search [--skills-dir PATH] [--catalog PATH] [--top 5] [--local] [--json] <query>
+  finalhalo skill search [--skills-dir PATH] [--catalog PATH] [--top 5] [--json] <query>
   finalhalo skill list   [--skills-dir PATH] [--catalog PATH] [--category CAT] [--json]
   finalhalo skill info   [--skills-dir PATH] [--catalog PATH]
 `)
@@ -150,7 +150,6 @@ func runSkillSearch(ctx context.Context, args []string, stdout, stderr io.Writer
 	skillsDir := fs.String("skills-dir", defaultSkillsDir(), "技能目录路径")
 	catalogPath := fs.String("catalog", os.Getenv("SKILL_SEARCH_CATALOG"), "catalog.json 路径")
 	top := fs.Int("top", 5, "返回条数")
-	localOnly := fs.Bool("local", false, "仅使用本地 BM25")
 	asJSON := fs.Bool("json", false, "JSON 输出")
 	cfgFlag := fs.String("config", "", "配置文件路径")
 	if err := fs.Parse(args); err != nil {
@@ -166,24 +165,21 @@ func runSkillSearch(ctx context.Context, args []string, stdout, stderr io.Writer
 		fmt.Fprintln(stderr, "未找到技能目录:", err)
 		return 1
 	}
-	var hits []skills.Hit
-	fallback := true
-	if !*localOnly {
-		cfg, loadErr := config.Load(*cfgFlag)
-		if loadErr == nil && cfg.LLM.APIKey != "" && cfg.LLM.BaseURL != "" && cfg.LLM.Model != "" {
-			cli := llm.NewClient(llm.Config{BaseURL: cfg.LLM.BaseURL, APIKey: cfg.LLM.APIKey, Model: cfg.LLM.Model})
-			raw, routeErr := skills.RequestRoute(ctx, cli, cat.Skills, q, *top)
-			if routeErr != nil {
-				fmt.Fprintf(stderr, "skill search: chat failed (%v), falling back to local BM25\n", routeErr)
-			} else if hits, err = skills.ParseRouterJSON(raw, cat.Skills, *top); err != nil {
-				fmt.Fprintf(stderr, "skill search: router JSON error (%v), falling back to local BM25\n", err)
-			} else {
-				fallback = false
-			}
-		}
+	cfg, loadErr := config.Load(*cfgFlag)
+	if loadErr != nil || cfg.LLM.APIKey == "" || cfg.LLM.BaseURL == "" || cfg.LLM.Model == "" {
+		fmt.Fprintf(stderr, "skill search: missing LLM config (%v)\n", loadErr)
+		return 1
 	}
-	if fallback {
-		hits = skills.SearchBM25(cat.Skills, q, *top)
+	cli := llm.NewClient(llm.Config{BaseURL: cfg.LLM.BaseURL, APIKey: cfg.LLM.APIKey, Model: cfg.LLM.Model})
+	raw, routeErr := skills.RequestRoute(ctx, cli, cat.Skills, q, *top)
+	if routeErr != nil {
+		fmt.Fprintf(stderr, "skill search: chat failed (%v)\n", routeErr)
+		return 1
+	}
+	hits, err := skills.ParseRouterJSON(raw, cat.Skills, *top)
+	if err != nil {
+		fmt.Fprintf(stderr, "skill search: router JSON error (%v)\n", err)
+		return 1
 	}
 	if *asJSON {
 		if hits == nil {
@@ -204,9 +200,6 @@ func runSkillSearch(ctx context.Context, args []string, stdout, stderr io.Writer
 		fmt.Fprintf(stdout, "#%d %s [%s] (%s%s) -> %s\n  %s\n", i+1, h.Name, strings.Join(h.Categories, ","), h.Source, func() string {
 			if h.Reason != "" {
 				return ": " + h.Reason
-			}
-			if h.Score > 0 {
-				return fmt.Sprintf(": %.3f", h.Score)
 			}
 			return ""
 		}(), path, h.Description)

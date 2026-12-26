@@ -45,7 +45,7 @@ func BuildRouterSystem(list []Skill) string {
 	return b.String()
 }
 
-// RequestRoute 发出一次技能路由请求。调用方分别处理取消、解析失败和本地回退。
+// RequestRoute 发出一次技能路由请求。调用方分别处理取消与解析失败。
 func RequestRoute(ctx context.Context, client *llm.Client, list []Skill, query string, top int) (string, error) {
 	ctx, cancel := context.WithTimeout(llm.WithThinking(ctx, "off"), 20*time.Second)
 	defer cancel()

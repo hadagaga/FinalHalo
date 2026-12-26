@@ -1,4 +1,4 @@
-// Package skills 提供本地 Agent Skills 的离线目录加载、BM25 检索与 Chat 路由提示词组装。
+// Package skills 提供本地 Agent Skills 的离线目录加载与 Chat 路由提示词组装。
 // 零第三方依赖；优先读取 catalog.json，其次 registry.yaml，最后直接扫描 SKILL.md。
 package skills
 
@@ -43,7 +43,6 @@ type Catalog struct {
 // Hit 统一检索结果。
 type Hit struct {
 	Name        string   `json:"name"`
-	Score       float64  `json:"score,omitempty"`
 	Reason      string   `json:"reason,omitempty"`
 	Source      string   `json:"source"`
 	Categories  []string `json:"categories,omitempty"`

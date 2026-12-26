@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestSkillSearchFallback(t *testing.T) {
+func TestSkillSearchRouterReply(t *testing.T) {
 	dir := t.TempDir()
 	cat := filepath.Join(dir, "catalog.json")
 	if err := os.WriteFile(cat, []byte(`{"skills":[{"name":"formatting","description":"formatting text"}]}`), 0600); err != nil {
@@ -33,7 +33,10 @@ func TestSkillSearchFallback(t *testing.T) {
 		var out, diag bytes.Buffer
 		code := runSkillSearch(t.Context(), []string{"--catalog", cat, "--json", "formatting"}, &out, &diag)
 		srv.Close()
-		if code != 0 || (reply == "[]" && (strings.TrimSpace(out.String()) != "[]" || diag.Len() != 0)) || (reply == "invalid" && (!strings.Contains(out.String(), "bm25") || !strings.Contains(diag.String(), "router JSON error"))) {
+		if reply == "[]" && (code != 0 || strings.TrimSpace(out.String()) != "[]" || diag.Len() != 0) {
+			t.Fatalf("reply=%s code=%d out=%s diag=%s", reply, code, &out, &diag)
+		}
+		if reply == "invalid" && (code != 1 || out.Len() != 0 || !strings.Contains(diag.String(), "router JSON error")) {
 			t.Fatalf("reply=%s code=%d out=%s diag=%s", reply, code, &out, &diag)
 		}
 	}

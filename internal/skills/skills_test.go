@@ -54,7 +54,7 @@ func TestCatalogLoadAndSkillContentSecurity(t *testing.T) {
 	}
 }
 
-func TestRouterJSONAndBM25Fallback(t *testing.T) {
+func TestRouterJSON(t *testing.T) {
 	list := []Skill{
 		{Name: "php-file-audit", Categories: []string{"web-audit"}, Description: "Finds LFI/RFI and upload inclusion."},
 		{Name: "sqli-sql-injection", Categories: []string{"web"}, Description: "SQL injection playbook."},
@@ -70,10 +70,6 @@ func TestRouterJSONAndBM25Fallback(t *testing.T) {
 	empty, err := ParseRouterJSON("[]", list, 5)
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("expected empty hits, got %+v err=%v", empty, err)
-	}
-	bm := SearchBM25(list, "LFI inclusion", 3)
-	if len(bm) == 0 || bm[0].Name != "php-file-audit" || bm[0].Source != "bm25" {
-		t.Fatalf("unexpected BM25 hits: %+v", bm)
 	}
 }
 

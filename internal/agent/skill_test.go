@@ -103,11 +103,11 @@ func TestBuiltinSkillToolAndBudgetClosure(t *testing.T) {
 		t.Fatalf("expected op=get to be rejected pointing to read_file, got %+v", getRes)
 	}
 
-	// LLM 故障时自动降级本地 BM25
+	// LLM 故障时直接返回失败，不再做本地 BM25 回退
 	srv.Close()
 	fbRes := a.skill(context.Background(), 1, llm.ToolCall{Function: llm.Function{Name: "skill", Arguments: `{"op":"search","query":"LFI inclusion","top":3}`}})
-	if fbRes.Error != "" || !strings.Contains(fbRes.Output, "bm25 fallback") || !strings.Contains(fbRes.Output, "php-file-audit") {
-		t.Fatalf("unexpected fallback result: %+v", fbRes)
+	if fbRes.Error == "" {
+		t.Fatalf("expected error on router failure, got %+v", fbRes)
 	}
 }
 
