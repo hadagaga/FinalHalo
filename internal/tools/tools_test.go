@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/hadagaga/FinalHalo/internal/config"
 )
 
 func TestMain(m *testing.M) {
@@ -527,4 +529,60 @@ func TestExecPrivateEnv(t *testing.T) {
 	if r.Error != "" || !strings.Contains(r.Output, "x!") {
 		t.Fatalf("%+v", r)
 	}
+}
+
+func TestConfiguredToolsFreezeEnvironment(t *testing.T) {
+	old := runtimeCfg.Load()
+	t.Cleanup(func() { runtimeCfg.Store(old) })
+	t.Chdir(t.TempDir())
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"DATA_DIR", "MEMORY_DIR", "TOOL_DIR", "SKILLS_DIR", "MAX_TOOL_OUTPUT", "EXEC_TIMEOUT", "MAX_READ_LINES", "MAX_SUBAGENTS"}
+	for _, key := range keys {
+		t.Setenv("FINALHALO_"+key, "")
+	}
+	if err := os.WriteFile("test.toml", []byte(`[paths]
+data_dir="data-file"
+memory_dir="notes"
+tool_dir="scripts"
+skills_dir="lib"
+[tools]
+max_tool_output=450
+exec_timeout=8
+max_read_lines=36
+[subagent]
+max_concurrent=5`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FINALHALO_DATA_DIR", "env")
+	t.Setenv("FINALHALO_MAX_TOOL_OUTPUT", "600")
+	t.Setenv("FINALHALO_EXEC_TIMEOUT", "bad")
+	t.Setenv("FINALHALO_MAX_READ_LINES", "-1")
+	cfg, err := config.Load("test.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetConfig(cfg)
+	for _, key := range keys {
+		t.Setenv("FINALHALO_"+key, "77")
+	}
+	t.Chdir(t.TempDir())
+	want := Paths{Data: filepath.Join(dir, "env"), Memory: filepath.Join(dir, "notes"), Tool: filepath.Join(dir, "scripts"), Skills: filepath.Join(dir, "lib")}
+	if got := ResolvePaths(0); got != want || maxOutputChars() != 600 || execTimeout() != 8*time.Second || maxReadLines() != 2000 || maxSubagentSlots() != 5 {
+		t.Fatalf("paths=%+v config=%+v", got, getConfig())
+	}
+	var wg sync.WaitGroup
+	for id := int64(101); id <= 108; id++ {
+		wg.Go(func() {
+			wd := filepath.Join(dir, strconv.FormatInt(id, 10))
+			SetSessionWorkdir(id, wd)
+			defer ClearSessionWorkdir(id)
+			if p := ResolvePaths(id); p.Session != wd || p.Data != want.Data {
+				t.Errorf("session %d: %+v", id, p)
+			}
+		})
+	}
+	wg.Wait()
 }

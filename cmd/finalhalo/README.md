@@ -83,6 +83,14 @@ notice = "[进展提示] 自定义检查点提示..."
 | 4 | timeout | 根墙钟到期 |
 | 130 | interrupted | SIGINT 或 SIGTERM 中断 |
 
+## 外部调度接口（serve）
+
+```sh
+./finalhalo serve --addr 127.0.0.1:7878 --config config.toml
+```
+
+`serve` 启动 HTTP JSON API 与 SSE 事件流，供外部调度器按会话隔离地创建会话、运行、暂停/恢复/取消、查询历史与 Context、Split 历史与订阅事件。`run` 同时支持 `--workdir DIR`，为本次及后续该会话的工具执行指定工作目录。
+
 ## 容器评测与数据库导出
 
 本机默认仍将数据库和日志写入数据目录。容器评测按任务设置以下变量，无需挂载卷。

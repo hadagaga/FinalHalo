@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -279,5 +280,51 @@ func TestOpenRequiresPath(t *testing.T) {
 	if db, err := Open(""); err == nil {
 		db.Close()
 		t.Fatal("empty database path accepted")
+	}
+}
+
+func TestSplitSummaryReferences(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := db.NewSession("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const literal = "issue #1 色值 #123456 旧引用 #1 [history:#999] "
+	const original = literal + "[history:#1]"
+	msgs := []llm.Message{
+		{Role: "user", Content: original},
+		{Role: "user", Name: llm.BoundaryName, Content: "[Archived before #1 | history]"},
+		{Role: "user", Name: llm.SummaryName, Content: original},
+		{Role: "assistant", Content: "done"},
+	}
+	if err := db.SaveMessages(s.ID, msgs); err != nil {
+		t.Fatal(err)
+	}
+	id := s.ID
+	for range 2 {
+		src, err := db.LoadMessages(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, _, err := db.SplitSession(t.Context(), id, src[3].ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := db.LoadMessages(next.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[0].Content != original || got[1].TailStart() != got[0].ID || got[2].Content != literal+fmt.Sprintf("[history:#%d]", got[0].ID) {
+			t.Fatalf("split summary=%q boundary=%q", got[2].Content, got[1].Content)
+		}
+		id = next.ID
+	}
+	src, err := db.LoadMessages(s.ID)
+	if err != nil || src[2].Content != original {
+		t.Fatalf("source modified: %v", err)
 	}
 }

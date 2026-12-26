@@ -7,32 +7,26 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/hadagaga/FinalHalo/internal/agent"
 	"github.com/hadagaga/FinalHalo/internal/budget"
+	"github.com/hadagaga/FinalHalo/internal/infra"
 	"github.com/hadagaga/FinalHalo/internal/prompt"
 	"github.com/hadagaga/FinalHalo/internal/store"
+	"github.com/hadagaga/FinalHalo/internal/tools"
 )
 
-type usage struct {
-	Prompt     int64 `json:"prompt_tokens"`
-	Cached     int64 `json:"cached_tokens"`
-	Completion int64 `json:"completion_tokens"`
-	Total      int64 `json:"total_tokens"`
-	Requests   int   `json:"requests"`
-	Tools      int   `json:"tool_calls"`
-	Unknown    int   `json:"unknown_usage_requests"`
-}
-
 type result struct {
-	Session  int64   `json:"session_id"`
-	Status   string  `json:"status"`
-	Answer   string  `json:"answer"`
-	Usage    usage   `json:"usage"`
-	Duration int64   `json:"duration_ms"`
-	Error    *string `json:"error"`
+	Session  int64          `json:"session_id"`
+	Status   string         `json:"status"`
+	Answer   string         `json:"answer"`
+	Usage    store.RunUsage `json:"usage"`
+	Duration int64          `json:"duration_ms"`
+	Error    *string        `json:"error"`
 }
 
 func runTask(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) int {
@@ -42,6 +36,7 @@ func runTask(ctx context.Context, args []string, in io.Reader, out, diag io.Writ
 	path := fs.String("config", "", "配置文件路径")
 	promptsPath := fs.String("prompts", "", "本次运行覆盖内置提示词的 TOML 文件路径")
 	id := fs.Int64("session", 0, "恢复会话 ID，0 表示新建")
+	workdir := fs.String("workdir", "", "会话工作目录（覆盖默认 session-<id> 目录）")
 	asJSON := fs.Bool("json", false, "输出单个 JSON 结果")
 	fs.Usage = func() {
 		fmt.Fprintln(diag, "用法: finalhalo run [选项] [任务文本]（省略文本时从 stdin 读取）")
@@ -83,33 +78,16 @@ func runTask(ctx context.Context, args []string, in io.Reader, out, diag io.Writ
 		if err == nil {
 			err = withAgent(*path, func(a *agent.Agent, db *store.Store) error {
 				a.MergePrompts(overrides)
-				return r.execute(ctx, a, db, *id, text, &snap)
+				return r.execute(ctx, a, db, *id, text, *workdir, &snap)
 			})
 		}
 	}
 	r.Duration = time.Since(start).Milliseconds()
-	r.Usage = usage{
-		Prompt: int64(snap.Usage.PromptTokens), Cached: int64(snap.Usage.CachedTokens),
-		Completion: int64(snap.Usage.CompletionTokens), Total: snap.TokenUsed,
-		Requests: snap.ReqUsed, Tools: snap.ToolUsed, Unknown: snap.UnknownReqs,
-	}
-	code := 0
-	r.Status = "completed"
+	code, status := taskStatus(ctx, err, snap.Deadline)
+	r.Status = status
 	if err != nil {
 		msg := err.Error()
 		r.Error = &msg
-		switch {
-		case ctx.Err() != nil:
-			code, r.Status = 130, "interrupted"
-		case errors.Is(err, errInput):
-			code, r.Status = 2, "invalid_input"
-		case errors.Is(err, budget.ErrDenied):
-			code, r.Status = 3, "budget_exhausted"
-		case errors.Is(err, budget.ErrRootDeadline) || (errors.Is(err, context.DeadlineExceeded) && !snap.Deadline.IsZero() && !time.Now().Before(snap.Deadline)):
-			code, r.Status = 4, "timeout"
-		default:
-			code, r.Status = 1, "failed"
-		}
 	}
 	if *asJSON {
 		err = json.NewEncoder(out).Encode(r)
@@ -124,6 +102,23 @@ func runTask(ctx context.Context, args []string, in io.Reader, out, diag io.Writ
 		return 1
 	}
 	return code
+}
+
+func taskStatus(ctx context.Context, err error, deadline time.Time) (int, string) {
+	switch {
+	case err == nil:
+		return 0, "completed"
+	case ctx.Err() != nil:
+		return 130, "interrupted"
+	case errors.Is(err, errInput):
+		return 2, "invalid_input"
+	case errors.Is(err, budget.ErrDenied):
+		return 3, "budget_exhausted"
+	case errors.Is(err, budget.ErrRootDeadline), errors.Is(err, context.DeadlineExceeded) && !deadline.IsZero() && !time.Now().Before(deadline):
+		return 4, "timeout"
+	default:
+		return 1, "failed"
+	}
 }
 
 func taskText(ctx context.Context, args []string, in io.Reader) (string, error) {
@@ -153,7 +148,7 @@ func taskText(ctx context.Context, args []string, in io.Reader) (string, error) 
 	return text, nil
 }
 
-func (r *result) execute(ctx context.Context, a *agent.Agent, db *store.Store, id int64, text string, snap *budget.PoolSnapshot) error {
+func (r *result) execute(ctx context.Context, a *agent.Agent, db *store.Store, id int64, text, workdir string, snap *budget.PoolSnapshot) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -174,7 +169,46 @@ func (r *result) execute(ctx context.Context, a *agent.Agent, db *store.Store, i
 		}
 		r.Session = id
 	}
+	wd := strings.TrimSpace(workdir)
+	if wd != "" {
+		abs, err := filepath.Abs(wd)
+		if err != nil {
+			return fmt.Errorf("%w: 工作目录无效: %v", errInput, err)
+		}
+		if err := os.MkdirAll(abs, 0o755); err != nil {
+			return fmt.Errorf("%w: 创建工作目录失败: %v", errInput, err)
+		}
+		if err := db.SetSessionWorkdir(r.Session, abs); err != nil {
+			return err
+		}
+		wd = abs
+	} else if stored, err := db.GetSessionWorkdir(r.Session); err == nil {
+		wd = stored
+	}
+	tools.SetSessionWorkdir(r.Session, wd)
+
+	// 运行记录与事件落盘；无引擎上下文时 Agent 行为不变。
+	eng := infra.NewEngine(db)
+	x := a.Exploration()
+	h, err := eng.BeginRun(r.Session, "", infra.PauseNone, x.Limits.Tokens, int(x.Limits.Duration/time.Second))
+	if err != nil {
+		return err
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	h.SetCancel(cancel)
+	defer cancel()
+	h.SetConfigMeta(map[string]any{"workdir": wd})
+	agentCtx := h.WithContext(runCtx)
+	h.MarkRunning()
+	start := time.Now()
 	var runErr error
-	r.Answer, runErr = a.Run(ctx, r.Session, text, "", agent.Callbacks{OnSettled: func(s budget.PoolSnapshot) { *snap = s }})
+	r.Answer, runErr = a.RunWithExploration(agentCtx, r.Session, text, "", x, agent.Callbacks{OnSettled: func(s budget.PoolSnapshot) { *snap = s }})
+	_, status := taskStatus(ctx, runErr, snap.Deadline)
+	var errStr string
+	if runErr != nil {
+		errStr = runErr.Error()
+	}
+	r.Usage = infra.RunUsage(*snap)
+	h.Finish(status, errStr, r.Answer, r.Usage, time.Since(start).Milliseconds())
 	return runErr
 }

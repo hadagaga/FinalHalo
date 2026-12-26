@@ -55,7 +55,7 @@ func openURI(uri, path string, personal bool) (*Store, error) {
 		var count int
 		if err := db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&count); err != nil {
 			db.Close()
-			return nil, errors.New("个人数据库不可读，请检查解锁凭据、文件及权限")
+			return nil, err
 		}
 	}
 	if _, err := db.Exec(`PRAGMA journal_mode=WAL;`); err != nil {
@@ -109,7 +109,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, id);`
 			}
 		}
 	}
-	return nil
+	return s.migrateInfra()
 }
 
 // Close 关闭数据库。

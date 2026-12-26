@@ -31,13 +31,13 @@ type setup struct {
 	steps                       []setupStep
 	index, width, height        int
 	input                       textinput.Model
-	accepted                    bool
+	accepted, fresh             bool
 }
 
-func ReadPassphrase(ctx context.Context, retry bool) (string, error) {
-	s := &setup{steps: []setupStep{unlock}}
+func ReadPassphrase(ctx context.Context, path string, fresh, retry bool) (string, error) {
+	s := &setup{steps: []setupStep{unlock}, path: path, fresh: fresh}
 	if retry {
-		s.notice = "解锁失败，请检查口令、文件和权限后重试"
+		s.notice = "解锁失败，请核对口令或检查文件是否损坏"
 	}
 	err := s.run(ctx)
 	return s.pass, err
@@ -190,8 +190,15 @@ func (s *setup) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (s *setup) body() string {
 	step := s.steps[s.index]
-	title := []string{"设置或输入解锁口令", "模型端点", "模型名称", "API Key（可留空）", "再次输入解锁口令", "确认安装"}[step]
-	hint := []string{"首次使用时创建口令，遗失后无法找回", "例如 https://example.org/v1", "填写服务商提供的模型 ID", "留空可在运行时通过环境变量提供", "确认首次安装使用的口令", "确认后写入加密个人库"}[step]
+	title := []string{"输入已有个人库口令", "模型端点", "模型名称", "API Key（可留空）", "再次输入解锁口令", "确认安装"}[step]
+	hint := []string{"请输入原口令", "例如 https://example.org/v1", "填写服务商提供的模型 ID", "留空可在运行时通过环境变量提供", "确认首次安装使用的口令", "确认后写入加密个人库"}[step]
+	if step == unlock {
+		if s.fresh {
+			title = "设置新个人库口令"
+			hint = "口令遗失后无法找回"
+		}
+		hint += "\n" + s.path
+	}
 	w := max(1, min(64, s.width-2))
 	content := s.input.View()
 	action := "Enter 继续"

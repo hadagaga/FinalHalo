@@ -136,10 +136,15 @@ func Load(explicitPath string) (Config, error) {
 		cfg.ConfigFile = mustAbs(path)
 	}
 
-	applyEnv(&cfg)
-	applyDefaults(&cfg)
-	resolvePaths(&cfg)
-	return cfg, nil
+	return cfg.Resolved(), nil
+}
+
+// Resolved 在副本上应用环境覆盖、默认值与绝对路径，不读配置文件。
+func (c Config) Resolved() Config {
+	applyEnv(&c)
+	applyDefaults(&c)
+	resolvePaths(&c)
+	return c
 }
 
 func applyEnv(c *Config) {

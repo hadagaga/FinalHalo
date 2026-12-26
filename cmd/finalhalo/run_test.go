@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hadagaga/FinalHalo/internal/store"
 )
 
 func TestRunBypassesSetup(t *testing.T) {
@@ -113,15 +115,30 @@ func TestRunTask(t *testing.T) {
 	check(2, "invalid_input", "x", "--session", "999")
 	check(2, "invalid_input", "x", "--config", path+".missing")
 	r := check(0, "completed", "first\n", "--config", path)
-	if r.Session != 1 || r.Answer != "answer" || r.Usage != (usage{Prompt: 10, Cached: 6, Completion: 2, Total: 12, Requests: 1}) {
+	if r.Session != 1 || r.Answer != "answer" || r.Usage != (store.RunUsage{PromptTokens: 10, CachedTokens: 6, CompletionTokens: 2, TotalTokens: 12, Requests: 1}) {
 		t.Fatalf("%+v", r)
+	}
+	db, err := store.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := db.LatestRun(r.Session)
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Usage != r.Usage {
+		t.Fatalf("stored=%+v CLI=%+v", record.Usage, r.Usage)
+	}
+	if record.BudgetTokens != 10000 || record.BudgetSeconds != 30 {
+		t.Fatalf("run budget: %d tokens, %ds", record.BudgetTokens, record.BudgetSeconds)
 	}
 	out.Reset()
 	if code := runTask(ctx, []string{"--session", "1", "continue"}, nil, &out, &diag); code != 0 || out.String() != "answer\n" {
 		t.Fatal(code, &out, &diag)
 	}
 	t.Setenv("FINALHALO_ROOT_TOKENS", "5")
-	if r := check(3, "budget_exhausted", "budget"); r.Usage.Total != 12 {
+	if r := check(3, "budget_exhausted", "budget"); r.Usage.TotalTokens != 12 {
 		t.Fatal(r)
 	}
 	t.Setenv("FINALHALO_ROOT_SECONDS", "1")
@@ -194,7 +211,7 @@ func TestRunPromptsOverride(t *testing.T) {
 	if code := runTask(t.Context(), []string{"--json", "--config", cfgPath, "--prompts", promptsPath, "hi"}, nil, &out, &diag); code != 0 {
 		t.Fatalf("expected exit 0, got %d stdout=%s stderr=%s", code, &out, &diag)
 	}
-	if gotSystem != "CUSTOM_MAIN_SYSTEM" {
-		t.Fatalf("expected custom system prompt, got %q", gotSystem)
+	if !strings.HasPrefix(gotSystem, "CUSTOM_MAIN_SYSTEM") || !strings.Contains(gotSystem, "[启动快照]") {
+		t.Fatalf("expected custom system prompt with bootstrap snapshot, got %q", gotSystem)
 	}
 }

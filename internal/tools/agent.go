@@ -13,10 +13,7 @@ import (
 	"github.com/hadagaga/FinalHalo/internal/logging"
 )
 
-const (
-	defaultMaxSubagents = 2
-	maxSubagentWaitSec  = 120
-)
+const maxSubagentWaitSec = 120
 
 // SubagentRunner 由 Agent 实现并经 context 注入，避免 tools ↔ agent 循环依赖。
 type SubagentRunner interface {
@@ -210,7 +207,7 @@ var (
 )
 
 func maxSubagentSlots() int {
-	return intOrEnv("FINALHALO_MAX_SUBAGENTS", getConfig().MaxSubagents, defaultMaxSubagents)
+	return getConfig().slots
 }
 
 func acquireSubagentSlot() (int, int, bool) {

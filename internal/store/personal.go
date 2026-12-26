@@ -10,7 +10,10 @@ import (
 	"strings"
 
 	"github.com/hadagaga/FinalHalo/internal/prompt"
+	"github.com/ncruces/go-sqlite3"
 )
+
+var ErrUnlock = errors.New("无法解锁个人库，请核对凭据或检查文件是否损坏")
 
 // OpenPersonal 只接受加密库。口令使用 textkey，空口令使用现有环境原始密钥。
 func OpenPersonal(path, passphrase string, create bool) (*Store, error) {
@@ -47,7 +50,14 @@ func OpenPersonal(path, passphrase string, create bool) (*Store, error) {
 	}
 	db, err := openURI(uri+"&mode=rw", path, true)
 	if err != nil {
-		return nil, errors.New("无法打开个人数据库，请检查解锁凭据、文件及权限")
+		switch {
+		case errors.Is(err, sqlite3.NOTADB):
+			return nil, ErrUnlock
+		case errors.Is(err, sqlite3.BUSY), errors.Is(err, sqlite3.LOCKED):
+			return nil, errors.New("个人数据库忙，请稍后重试")
+		default:
+			return nil, errors.New("无法打开或初始化个人库，请检查文件、权限和可用空间")
+		}
 	}
 	return db, nil
 }

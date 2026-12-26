@@ -139,8 +139,9 @@ See [cmd/finalhalo/README.md](cmd/finalhalo/README.md) for session resumption, C
 
 ## Configuration & Project Layout
 
-<details>
-<summary><strong>Configuration reference</strong> (see <code>config.toml.example</code>)</summary>
+### Configuration Reference
+
+See [`config.toml.example`](config.toml.example) for full inline comments.
 
 | Section | Purpose | Key Settings / Env Vars |
 | --- | --- | --- |
@@ -154,10 +155,7 @@ See [cmd/finalhalo/README.md](cmd/finalhalo/README.md) for session resumption, C
 
 > Note: `config.toml.example` defaults to `root_tokens = 100000000` and `root_seconds = 7200` for long-horizon runs. Lower them under `[exploration]` to match your cost and time limits.
 
-</details>
-
-<details>
-<summary><strong>Project directory structure</strong></summary>
+### Project Directory Structure
 
 ```text
 .
@@ -176,8 +174,6 @@ See [cmd/finalhalo/README.md](cmd/finalhalo/README.md) for session resumption, C
 ├── scripts/build.sh      # Zero-CGO local & linux/amd64 build script
 └── config.toml.example   # Example configuration template
 ```
-
-</details>
 
 ---
 

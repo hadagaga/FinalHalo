@@ -22,12 +22,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
 	_ "golang.org/x/image/webp"
 
+	"github.com/hadagaga/FinalHalo/internal/config"
 	"github.com/hadagaga/FinalHalo/internal/llm"
 	"github.com/hadagaga/FinalHalo/internal/logging"
 )
@@ -51,42 +53,57 @@ const (
 	Agent     = "agent"
 )
 
-const (
-	defaultExecTimeout    = 120 * time.Second
-	defaultMaxReadLines   = 2000
-	defaultMaxOutputChars = 30000
-	defaultMaxImageBytes  = 5 * 1024 * 1024
-)
+const defaultMaxImageBytes = 5 * 1024 * 1024
 
-// Config 工具与子代理运行时配置（由启动入口注入；环境变量优先以便测试与容器覆盖）。
-type Config struct {
-	DataDir       string
-	MemoryDir     string
-	ToolDir       string
-	SkillsDir     string
-	MaxToolOutput int
-	ExecTimeout   time.Duration
-	MaxReadLines  int
-	MaxSubagents  int
+type toolConfig struct {
+	paths  config.PathsConfig
+	limits config.ToolsConfig
+	slots  int
 }
 
 var (
-	cfgMu      sync.RWMutex
-	runtimeCfg Config
+	runtimeCfg atomic.Pointer[toolConfig]
+
+	workdirMu      sync.RWMutex
+	sessionWorkdir = map[int64]string{}
 )
 
-// SetConfig 注入工具模块默认配置。
-func SetConfig(cfg Config) {
-	cfgMu.Lock()
-	runtimeCfg = cfg
-	cfgMu.Unlock()
+// SetSessionWorkdir 为指定会话登记外部指定的工作目录（空串清除，恢复默认 <Data>/session-<id>）。
+func SetSessionWorkdir(sessionID int64, dir string) {
+	if sessionID <= 0 {
+		return
+	}
+	workdirMu.Lock()
+	if strings.TrimSpace(dir) == "" {
+		delete(sessionWorkdir, sessionID)
+	} else {
+		sessionWorkdir[sessionID] = dir
+	}
+	workdirMu.Unlock()
 }
 
-func getConfig() Config {
-	cfgMu.RLock()
-	c := runtimeCfg
-	cfgMu.RUnlock()
-	return c
+// ClearSessionWorkdir 清除会话工作目录覆盖。
+func ClearSessionWorkdir(sessionID int64) { SetSessionWorkdir(sessionID, "") }
+
+// SessionWorkdir 返回会话当前登记的工作目录（未登记返回空）。
+func SessionWorkdir(sessionID int64) string {
+	workdirMu.RLock()
+	defer workdirMu.RUnlock()
+	return sessionWorkdir[sessionID]
+}
+
+// SetConfig 仅保存已解析的工具配置，不保留模型凭据。
+func SetConfig(c config.Config) {
+	runtimeCfg.Store(&toolConfig{c.Paths, c.Tools, c.Subagent.MaxConcurrent})
+}
+
+func getConfig() toolConfig {
+	if c := runtimeCfg.Load(); c != nil {
+		return *c
+	}
+	// 未经过应用入口的独立调用沿用环境与默认值，不加载用户文件。
+	c := config.Config{}.Resolved()
+	return toolConfig{c.Paths, c.Tools, c.Subagent.MaxConcurrent}
 }
 
 // Paths 运行时目录（全部解析为绝对路径，消除相对路径嵌套或 cwd 漂移）。
@@ -100,39 +117,15 @@ type Paths struct {
 
 // ResolvePaths 解析全部运行时目录为绝对路径。sessionID <= 0 时 Session 为空。
 func ResolvePaths(sessionID int64) Paths {
-	c := getConfig()
-	p := Paths{
-		Data:   mustAbs(cfgOrEnv("FINALHALO_DATA_DIR", c.DataDir, "data")),
-		Memory: mustAbs(cfgOrEnv("FINALHALO_MEMORY_DIR", c.MemoryDir, "memory")),
-		Tool:   mustAbs(cfgOrEnv("FINALHALO_TOOL_DIR", c.ToolDir, "tool")),
-		Skills: mustAbs(cfgOrEnv("FINALHALO_SKILLS_DIR", c.SkillsDir, "skills")),
-	}
+	c := getConfig().paths
+	p := Paths{Data: c.DataDir, Memory: c.MemoryDir, Tool: c.ToolDir, Skills: c.SkillsDir}
 	if sessionID > 0 {
 		p.Session = filepath.Join(p.Data, "session-"+strconv.FormatInt(sessionID, 10))
-	}
-	return p
-}
-
-func cfgOrEnv(envKey, cfgVal, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
-		return v
-	}
-	if v := strings.TrimSpace(cfgVal); v != "" {
-		return v
-	}
-	return fallback
-}
-
-func intOrEnv(envKey string, cfgVal, fallback int) int {
-	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
+		if override := SessionWorkdir(sessionID); override != "" {
+			p.Session = override
 		}
 	}
-	if cfgVal > 0 {
-		return cfgVal
-	}
-	return fallback
+	return p
 }
 
 func mustAbs(p string) string {
@@ -215,15 +208,7 @@ func DefinitionsFor(isSubagent bool) []llm.Tool {
 // Execute 内置工具统一分发入口：分页和进程流已在源头限长，其余结果在此限长。
 // sessionID > 0 时启用会话工作目录隔离（<Data>/session-<id>/）；<= 0 时不隔离。
 func Execute(ctx context.Context, sessionID int64, name, args string) Result {
-	log := logging.EnsureSession(ctx, "tools", sessionID)
-	t0 := time.Now()
-	log.Info("工具执行开始",
-		"event", "tool.exec_start",
-		"tool", name,
-		"args_bytes", len(args),
-		"args_preview", logging.Preview(args, 120),
-	)
-
+	done := BeginToolLog(ctx, sessionID, name, args)
 	var r Result
 	switch name {
 	case Bash:
@@ -250,30 +235,53 @@ func Execute(ctx context.Context, sessionID int64, name, args string) Result {
 			r = r.LimitOutput()
 		}
 	}
-	outBytes, lines, maxLineBytes := logging.TextStats(r.Output)
-	dur := time.Since(t0).Milliseconds()
-
-	attrs := []any{
-		"event", "tool.exec_done",
-		"tool", name,
-		"ok", r.Error == "",
-		"duration_ms", dur,
-		"raw_bytes", rawBytes,
-		"output_bytes", outBytes,
-		"lines", lines,
-		"max_line_bytes", maxLineBytes,
-		"truncated", r.Truncated,
-		"output_preview", logging.Preview(r.Output, 120),
-	}
-	if r.Error != "" {
-		attrs = append(attrs, "err", r.Error)
-	}
-	if r.Error != "" || maxLineBytes >= 4000 {
-		log.Warn("工具执行结束(异常或超长单行)", attrs...)
-	} else {
-		log.Info("工具执行完成", attrs...)
-	}
+	done(r, rawBytes)
 	return r
+}
+
+// BeginToolLog 统一记录分发层和代理本地工具。历史和技能仅记录统计量。
+func BeginToolLog(ctx context.Context, sessionID int64, name, args string) func(Result, int) {
+	private := name == "history" || name == "skill"
+	preview := func(text string) string {
+		if private {
+			return ""
+		}
+		return logging.Preview(text, 120)
+	}
+	log := logging.EnsureSession(ctx, "tools", sessionID)
+	t0 := time.Now()
+	log.Info("工具执行开始",
+		"event", "tool.exec_start",
+		"tool", name,
+		"args_bytes", len(args),
+		"args_preview", preview(args),
+	)
+
+	return func(r Result, rawBytes int) {
+		outBytes, lines, maxLineBytes := logging.TextStats(r.Output)
+		dur := time.Since(t0).Milliseconds()
+
+		attrs := []any{
+			"event", "tool.exec_done",
+			"tool", name,
+			"ok", r.Error == "",
+			"duration_ms", dur,
+			"raw_bytes", rawBytes,
+			"output_bytes", outBytes,
+			"lines", lines,
+			"max_line_bytes", maxLineBytes,
+			"truncated", r.Truncated,
+			"output_preview", preview(r.Output),
+		}
+		if !private && r.Error != "" {
+			attrs = append(attrs, "err", r.Error)
+		}
+		if r.Error != "" || maxLineBytes >= 4000 {
+			log.Warn("工具执行结束(异常或超长单行)", attrs...)
+		} else {
+			log.Info("工具执行完成", attrs...)
+		}
+	}
 }
 
 func parseArgs[T any](raw string) (T, error) {
@@ -370,11 +378,7 @@ func mergeEnv(base []string, overrides ...string) []string {
 }
 
 func execTimeout() time.Duration {
-	c := getConfig()
-	if sec := intOrEnv("FINALHALO_EXEC_TIMEOUT", int(c.ExecTimeout.Seconds()), 0); sec > 0 {
-		return time.Duration(sec) * time.Second
-	}
-	return defaultExecTimeout
+	return time.Duration(getConfig().limits.ExecTimeout) * time.Second
 }
 
 // execCommand 在独立进程组内运行外部命令，超时或外部中断时先 SIGTERM 宽限冲刷输出，再强杀整棵进程树防孙进程逃逸。
@@ -492,7 +496,7 @@ func runPython(ctx context.Context, sessionID int64, rawArgs string) Result {
 }
 
 func maxReadLines() int {
-	return intOrEnv("FINALHALO_MAX_READ_LINES", getConfig().MaxReadLines, defaultMaxReadLines)
+	return getConfig().limits.MaxReadLines
 }
 
 // 先以非阻塞方式打开，避免 FIFO 等待另一端。只在已验证的描述符上读写。
@@ -736,7 +740,7 @@ func canonicalForGuard(p string) string {
 // --- 工具输出上下文内管理 ---
 
 func maxOutputChars() int {
-	return intOrEnv("FINALHALO_MAX_TOOL_OUTPUT", getConfig().MaxToolOutput, defaultMaxOutputChars)
+	return getConfig().limits.MaxToolOutput
 }
 
 // Failure 用于未执行或未取得进程退出状态的调用。

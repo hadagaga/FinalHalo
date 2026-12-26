@@ -21,6 +21,7 @@ import (
 	"github.com/hadagaga/FinalHalo/internal/budget"
 	"github.com/hadagaga/FinalHalo/internal/compaction"
 	"github.com/hadagaga/FinalHalo/internal/config"
+	"github.com/hadagaga/FinalHalo/internal/infra"
 	"github.com/hadagaga/FinalHalo/internal/llm"
 	"github.com/hadagaga/FinalHalo/internal/logging"
 	"github.com/hadagaga/FinalHalo/internal/prompt"
@@ -153,10 +154,21 @@ func (a *Agent) SetExploration(x Exploration) error {
 	return nil
 }
 
-func (a *Agent) exploration() Exploration {
+// Exploration 返回本次运行可复用的预算与租约配置快照。
+func (a *Agent) Exploration() Exploration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.explore
+}
+
+// NewConfigured 用应用启动配置初始化工具和压缩器。提示词和预算仍由入口按需设置。
+func NewConfigured(cfg config.Config, db *store.Store) *Agent {
+	tools.SetConfig(cfg)
+	return New(cfg.Client(), db, compaction.New(compaction.Config{
+		ContextWindow:   cfg.Context.ContextWindow,
+		MaxOutputTokens: cfg.Context.MaxOutputTokens,
+		KeepRecent:      cfg.Context.KeepRecent,
+	}))
 }
 
 // New 创建 Agent。comp 为 nil 时不做上下文压缩。
@@ -315,6 +327,7 @@ func (a *Agent) execCalls(ctx context.Context, sessionID int64, calls []llm.Tool
 	}
 	for _, call := range calls {
 		if ctx.Err() != nil {
+			infra.ToolDenied(ctx, sessionID, call.Function.Name, call.ID, call.Function.Arguments, "CANCELED: 任务已取消或超时，该工具未执行。")
 			out = append(out, pair(call, tools.Failure(call.Function.Name, "CANCELED: 任务已取消或超时，该工具未执行。")))
 			continue
 		}
@@ -323,6 +336,7 @@ func (a *Agent) execCalls(ctx context.Context, sessionID int64, calls []llm.Tool
 		}
 		if ex != nil {
 			if ctx.Err() != nil {
+				infra.ToolDenied(ctx, sessionID, call.Function.Name, call.ID, call.Function.Arguments, "CANCELED: 任务已取消或超时，该工具未执行。")
 				out = append(out, pair(call, tools.Failure(call.Function.Name, "CANCELED: 任务已取消或超时，该工具未执行。")))
 				continue
 			}
@@ -338,11 +352,14 @@ func (a *Agent) execCalls(ctx context.Context, sessionID int64, calls []llm.Tool
 					reason = "CANCELED"
 				}
 				log.Warn("工具调用未获预算准入", "event", "tool.budget_denied", "tool", call.Function.Name, "tool_call_id", call.ID, "reason", reason)
+				infra.ToolDenied(ctx, sessionID, call.Function.Name, call.ID, call.Function.Arguments, reason+": 工具未执行（预算/租约不足），无副作用。")
 				out = append(out, pair(call, tools.Failure(call.Function.Name, reason+": 工具未执行（预算/租约不足），无副作用。请基于该结果自行决定下一步。")))
 				continue
 			}
 		}
+		toolRec := infra.ToolStarted(ctx, sessionID, call.Function.Name, call.ID, call.Function.Arguments)
 		res := a.executeTool(toolCtx, sessionID, call, ex, expanded)
+		infra.ToolFinished(ctx, sessionID, toolRec, res.Output, res.Error)
 		if cb.OnToolRes != nil {
 			cb.OnToolRes(call.Function.Name, res.Error == "", res.Output)
 		}
@@ -352,6 +369,10 @@ func (a *Agent) execCalls(ctx context.Context, sessionID int64, calls []llm.Tool
 }
 
 func (a *Agent) executeTool(ctx context.Context, sessionID int64, call llm.ToolCall, ex *budget.Exec, expanded map[int64]bool) (result tools.Result) {
+	if call.Function.Name == "history" || call.Function.Name == "skill" {
+		done := tools.BeginToolLog(ctx, sessionID, call.Function.Name, call.Function.Arguments)
+		defer func() { done(result, len(result.Output)) }()
+	}
 	if ex != nil {
 		defer ex.SettleTools(1)
 		defer func() {
@@ -363,6 +384,9 @@ func (a *Agent) executeTool(ctx context.Context, sessionID int64, call llm.ToolC
 	}
 	if call.Function.Name == "history" {
 		return a.history(ctx, sessionID, call, expanded)
+	}
+	if call.Function.Name == "skill" {
+		return a.skill(ctx, sessionID, call)
 	}
 	return tools.Execute(ctx, sessionID, call.Function.Name, call.Function.Arguments)
 }
@@ -400,6 +424,15 @@ func (a *Agent) finishHandoff(ctx context.Context, sid int64, working []llm.Mess
 // 上下文管理与持久化正常启用；once 配置跳过上下文管理。
 // promptName 为空时使用 default 配置。
 func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName string, cb Callbacks) (answer string, runErr error) {
+	return a.run(ctx, sessionID, userText, promptName, a.Exploration(), cb)
+}
+
+// RunWithExploration 使用调用方指定的探索/预算配置运行本次任务，不修改 Agent 全局配置。
+func (a *Agent) RunWithExploration(ctx context.Context, sessionID int64, userText, promptName string, ex Exploration, cb Callbacks) (string, error) {
+	return a.run(ctx, sessionID, userText, promptName, ex, cb)
+}
+
+func (a *Agent) run(ctx context.Context, sessionID int64, userText, promptName string, x Exploration, cb Callbacks) (answer string, runErr error) {
 	// 同一会话串行执行，避免 SQLite 消息序列交错。
 	st := a.acquireSession(sessionID)
 	defer a.releaseSession(sessionID)
@@ -411,7 +444,6 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 	runStart := time.Now()
 
 	p := prompt.Get(promptName)
-	x := a.exploration()
 
 	// 工具型根 Run 默认创建任务级账本并启用动态租约（子 Run 沿用 context 中的账本）。
 	var pool *budget.Pool
@@ -484,10 +516,31 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 	// working 是发给模型的视图（system + 最后 boundary 之后的 API 视图），
 	// 随循环增长；完整历史只存在于 store。
 	isSub := tools.IsSubagent(ctx)
-	sysMsg := llm.Message{Role: llm.RoleSystem, Content: a.systemPrompt(p, isSub)}
+	sysContent := a.systemPrompt(p, isSub)
+	if p.ToolCall && !p.Once && !isSub && sessionID > 0 {
+		snap, serr := a.store.GetSessionBootstrap(sessionID)
+		if serr != nil {
+			log.Warn("读取会话启动快照失败", "event", "run.bootstrap_error", "err", serr)
+		}
+		if snap == "" {
+			snap = buildBootstrapSnapshot(ctx, sessionID)
+			if snap != "" {
+				if werr := a.store.SetSessionBootstrap(sessionID, snap); werr != nil {
+					log.Warn("保存会话启动快照失败", "event", "run.bootstrap_error", "err", werr)
+				}
+			}
+		}
+		if snap != "" {
+			sysContent += "\n\n" + snap
+		}
+	}
+	sysMsg := llm.Message{Role: llm.RoleSystem, Content: sysContent}
 	defs := toolDefs(p.ToolCall, isSub)
 	if p.ToolCall && !p.Once {
 		defs = append(defs, historyTool())
+		if cat := loadSessionSkills(sessionID); cat != nil && len(cat.Skills) > 0 {
+			defs = append(defs, skillTool())
+		}
 	}
 	overhead := fixedOverhead(sysMsg, defs)
 	working := append([]llm.Message{sysMsg}, compaction.APIView(history)...)
@@ -530,6 +583,12 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 	ex := budget.FromContext(ctx)
 	reactiveCount := 0
 	for i := 0; pool != nil || i < maxUnbudgetedIterations; i++ {
+		ctx = infra.BeginIteration(ctx, sessionID, i+1)
+		if gerr := infra.Gate(ctx, "turn"); gerr != nil {
+			log.Warn("运行在安全边界终止", "event", "run.gate_stop", "iter", i+1, "point", "turn", "err", gerr)
+			emitError(cb, gerr)
+			return "", gerr
+		}
 		if pool != nil && !isSub {
 			// 根作用域内的通知仅进入临时请求视图。
 			if events := tools.DrainRootEvents(sessionID, pool.RootID); len(events) > 0 {
@@ -572,6 +631,11 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 			return "", err
 		}
 
+		if gerr := infra.Gate(ctx, "pre_request"); gerr != nil {
+			log.Warn("运行在安全边界终止", "event", "run.gate_stop", "iter", i+1, "point", "pre_request", "err", gerr)
+			emitError(cb, gerr)
+			return "", gerr
+		}
 		if pre.summarySaved {
 			lastSummaryIter = i
 		}
@@ -682,11 +746,12 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 				working = append(working, llm.Message{Role: llm.RoleUser, Name: "bash-event", Pending: true, Content: fmt.Sprintf("[系统通知] 尚有 %d 个后台命令的结果未送达，结束本轮将取消仍在运行的命令。", jobs.Pending())})
 				continue
 			}
-			if err := a.store.SaveMessage(sessionID, reply); err != nil {
+			if err := a.store.SaveMessageID(sessionID, &reply); err != nil {
 				log.Error("保存助手最终回复失败", "event", "run.persist_error", "iter", i+1, "phase", "final_reply", "err", err)
 				emitError(cb, err)
 				return "", err
 			}
+			infra.RecordTurnDone(ctx, sessionID, true, reply.ID, nil)
 			log.Info("Agent Run 完成",
 				"event", "run.finish",
 				"iters", i+1,
@@ -743,6 +808,11 @@ func (a *Agent) Run(ctx context.Context, sessionID int64, userText, promptName s
 			emitError(cb, err)
 			return "", err
 		}
+		toolIDs := make([]int64, 0, len(batch)-1)
+		for j := 1; j < len(batch); j++ {
+			toolIDs = append(toolIDs, batch[j].ID)
+		}
+		infra.RecordTurnDone(ctx, sessionID, false, batch[0].ID, toolIDs)
 		if cerr := ctx.Err(); cerr != nil {
 			log.Warn("工具执行期间任务被取消/超时",
 				"event", "run.canceled",
@@ -984,6 +1054,8 @@ func (a *Agent) saveCompaction(ctx context.Context, sessionID int64, working []l
 	ctx = logging.WithSummaryAttempt(ctx, rand.Text())
 	audit := newSummaryAudit()
 	defer audit.log(ctx, sessionID, end, trigger, overhead, time.Now())
+	rangeStart, _ := compaction.Archive(before)
+	infra.CompactionStarted(ctx, sessionID, trigger, rangeStart, end)
 
 	var note string
 	if ctx.Err() != nil {
@@ -1003,14 +1075,24 @@ func (a *Agent) saveCompaction(ctx context.Context, sessionID int64, working []l
 			*pr = candidate
 		}
 	}
+	compactionDone := func(saved bool) {
+		infra.CompactionDone(ctx, sessionID, infra.CompactionInfo{
+			Trigger: trigger, RangeStart: rangeStart, RangeEnd: end, TailStartID: end,
+			Summarized: pr.Summarized, SummaryGenerated: audit.generated, SummaryAdopted: audit.adopted,
+			Reason: audit.reason, Saved: saved,
+		})
+	}
 	if err := ctx.Err(); err != nil {
+		compactionDone(false)
 		return err
 	}
 	if err := a.store.SaveMessages(sessionID, pr.Added); err != nil {
 		audit.save = "failed"
+		compactionDone(false)
 		return fmt.Errorf("保存上下文边界失败: %w", err)
 	}
 	audit.save = "saved"
+	compactionDone(true)
 	if cb.OnCompact != nil {
 		cb.OnCompact(trigger, pr.Summarized)
 	}

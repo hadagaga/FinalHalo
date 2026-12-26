@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -26,8 +27,32 @@ func readText(ctx context.Context, src io.Reader, start, pos, limit, budget int)
 		if rd.Buffered() < utf8.UTFMax && ctx.Err() != nil {
 			return Result{Error: ctx.Err().Error()}
 		}
-		// 非目标行只计换行，不逐字符解码。保留首行精确字符总数和文件总行数。
-		if total+1 < start || (total >= start && (kept >= budget || total-start+1 >= limit)) {
+		// 收齐页面后按块计数，保留精确总行数及末行无换行符的语义。
+		if total >= start && (kept >= budget || total-start+1 >= limit) {
+			partial := col > 0
+			for {
+				if err := ctx.Err(); err != nil {
+					return Result{Error: err.Error()}
+				}
+				part, err := rd.Peek(rd.Size())
+				if len(part) > 0 {
+					total += bytes.Count(part, []byte{'\n'})
+					partial = part[len(part)-1] != '\n'
+					_, _ = rd.Discard(len(part))
+				}
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					return Result{Error: err.Error()}
+				}
+			}
+			if partial {
+				total++
+			}
+			break
+		}
+		if total+1 < start {
 			part, err := rd.ReadSlice('\n')
 			col += len(part)
 			if err == bufio.ErrBufferFull {

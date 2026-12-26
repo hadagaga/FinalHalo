@@ -139,8 +139,9 @@ export FINALHALO_API_KEY="sk-..."
 
 ## 核心配置与项目结构
 
-<details>
-<summary><strong>核心配置项速查</strong>（完整注释见 <code>config.toml.example</code>）</summary>
+### 核心配置项速查
+
+完整注释见 [`config.toml.example`](config.toml.example)。
 
 | 配置段 | 说明 | 关键参数 / 环境变量 |
 | --- | --- | --- |
@@ -154,10 +155,7 @@ export FINALHALO_API_KEY="sk-..."
 
 > 提示：`config.toml.example` 默认面向长程任务（`root_tokens = 100000000`、`root_seconds = 7200`），日常使用请按需在 `[exploration]` 中下调。
 
-</details>
-
-<details>
-<summary><strong>项目目录结构</strong></summary>
+### 项目目录结构
 
 ```text
 .
@@ -176,8 +174,6 @@ export FINALHALO_API_KEY="sk-..."
 ├── scripts/build.sh      # 零 CGO 本机与 linux/amd64 构建脚本
 └── config.toml.example   # 配置文件模板
 ```
-
-</details>
 
 ---
 

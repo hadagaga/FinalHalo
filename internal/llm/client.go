@@ -343,11 +343,28 @@ func fromSDKMessage(m openai.ChatCompletionMessage) Message {
 	return out
 }
 
-// newParams 构造请求参数。
-func (c *Client) newParams(msgs []Message, tools []Tool, maxTokens int) openai.ChatCompletionNewParams {
+type thinkingCtxKey struct{}
+
+// WithThinking 在单次请求 context 上覆盖思考强度（如 "off"），不修改 Client 共享状态。
+func WithThinking(ctx context.Context, level string) context.Context {
+	if strings.TrimSpace(level) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, thinkingCtxKey{}, strings.TrimSpace(level))
+}
+
+func thinkingOf(ctx context.Context, fallback string) string {
+	if ctx != nil {
+		if v, ok := ctx.Value(thinkingCtxKey{}).(string); ok && v != "" {
+			return v
+		}
+	}
+	return fallback
+}
+
+func (c *Client) newParamsWithLevel(msgs []Message, tools []Tool, maxTokens int, level string) openai.ChatCompletionNewParams {
 	isDeepSeek := c.isDeepSeekEndpoint()
 	deepSeekTools := len(tools) > 0 && isDeepSeek
-	level := c.Thinking()
 	replayReasoning := deepSeekTools && level != "off"
 	p := openai.ChatCompletionNewParams{
 		Model:    shared.ChatModel(c.cfg.Model),
@@ -392,25 +409,34 @@ func messageStats(msgs []Message) (n, images, imageBytes int) {
 }
 
 // ChatMax 发起一次对话补全（非流式），可指定 max_tokens（0 表示不限制）。
-func (c *Client) ChatMax(ctx context.Context, messages []Message, tools []Tool, maxTokens int) (Message, int, error) {
+func (c *Client) ChatMax(ctx context.Context, messages []Message, tools []Tool, maxTokens int) (replyOut Message, ptokOut int, retErr error) {
 	log := logging.FromContext(ctx, "llm")
 	reqBytes, images, imageBytes := messageStats(messages)
 	t0 := time.Now()
 	log.Info("发起 LLM 请求", "event", "llm.request_start", "mode", "sync", "model", c.cfg.Model, "msgs", len(messages), "tools", len(tools), "max_tokens", maxTokens, "req_bytes", reqBytes, "image_count", images, "image_data_url_bytes", imageBytes)
+
+	var usage budget.Usage
+	var rawOut Message
+	info := RequestInfo{Kind: "sync", Model: c.cfg.Model, Thinking: thinkingOf(ctx, c.Thinking()), BaseURL: c.cfg.BaseURL, Messages: messages, Tools: tools}
+	if hook := requestHook(ctx); hook != nil {
+		ctx = hook.RequestStarted(ctx, info)
+		defer func() {
+			hook.RequestFinished(ctx, info, RequestResult{Usage: usage, Duration: time.Since(t0), Err: retErr, Response: rawOut})
+		}()
+	}
 
 	tk, ropts, aerr := admitRequest(ctx)
 	if aerr != nil {
 		log.Warn("LLM 请求被预算拒绝", "event", "llm.budget_denied", "finish_reason", "NA", "reasoning_tokens", "NA", "mode", "sync", "err", aerr)
 		return Message{}, 0, aerr
 	}
-	resp, err := c.sdk.Chat.Completions.New(ctx, c.newParams(messages, tools, maxTokens), ropts...)
+	resp, err := c.sdk.Chat.Completions.New(ctx, c.newParamsWithLevel(messages, tools, maxTokens, info.Thinking), ropts...)
 	dur := time.Since(t0).Milliseconds()
 	if err != nil {
 		settle(tk, budget.Usage{})
 		log.Warn("LLM 请求失败", "event", "llm.request_error", "mode", "sync", "finish_reason", "NA", "reasoning_tokens", "NA", "model", c.cfg.Model, "duration_ms", dur, "canceled", ctx.Err() != nil, "err", err)
 		return Message{}, 0, err
 	}
-	var usage budget.Usage
 	var reasoning any = "NA"
 	if resp.JSON.Usage.Valid() {
 		updateUsage(&usage, resp.Usage)
@@ -425,6 +451,7 @@ func (c *Client) ChatMax(ctx context.Context, messages []Message, tools []Tool, 
 		return Message{}, 0, err
 	}
 	out := fromSDKMessage(resp.Choices[0].Message)
+	rawOut = out
 	checked, ptok, checkErr := checkedReply(out, resp.Choices[0].FinishReason, usage.PromptTokens)
 	log.Info("LLM 请求完成", usageAttributes(usage, resp.Choices[0].FinishReason, reasoning,
 		"event", "llm.request_done", "mode", "sync", "model", c.cfg.Model,
@@ -556,21 +583,29 @@ func (d *completionDecoder) Next() bool {
 
 // ChatStream 流式对话补全：文本增量实时回调 onDelta（可 nil），
 // 返回聚合完成的 assistant 消息与 prompt tokens（usage 由流末尾 chunk 上报）。
-func (c *Client) ChatStream(ctx context.Context, messages []Message, tools []Tool, onDelta func(text string)) (Message, int, error) {
+func (c *Client) ChatStream(ctx context.Context, messages []Message, tools []Tool, onDelta func(text string)) (replyOut Message, ptokOut int, retErr error) {
 	log := logging.FromContext(ctx, "llm")
 	reqBytes, images, imageBytes := messageStats(messages)
 	t0 := time.Now()
 	log.Info("发起 LLM 流式请求", "event", "llm.request_start", "mode", "stream", "model", c.cfg.Model, "msgs", len(messages), "tools", len(tools), "max_tokens", 0, "req_bytes", reqBytes, "image_count", images, "image_data_url_bytes", imageBytes)
+
+	var usage budget.Usage
+	info := RequestInfo{Kind: "stream", Model: c.cfg.Model, Thinking: thinkingOf(ctx, c.Thinking()), BaseURL: c.cfg.BaseURL, Messages: messages, Tools: tools}
+	if hook := requestHook(ctx); hook != nil {
+		ctx = hook.RequestStarted(ctx, info)
+		defer func() {
+			hook.RequestFinished(ctx, info, RequestResult{Usage: usage, Duration: time.Since(t0), Err: retErr, Response: replyOut})
+		}()
+	}
 
 	tk, ropts, aerr := admitRequest(ctx)
 	if aerr != nil {
 		log.Warn("LLM 流式请求被预算拒绝", "event", "llm.budget_denied", "finish_reason", "NA", "reasoning_tokens", "NA", "mode", "stream", "err", aerr)
 		return Message{}, 0, aerr
 	}
-	var usage budget.Usage
 	var reasoning any = "NA"
 	defer func() { settle(tk, usage) }()
-	p := c.newParams(messages, tools, 0)
+	p := c.newParamsWithLevel(messages, tools, 0, info.Thinking)
 	// 在 SDK 投影上核对边界与紧邻摘要，不记录正文。
 	for i := len(p.Messages) - 1; i >= 0; i-- {
 		u := p.Messages[i].OfUser

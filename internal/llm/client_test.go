@@ -338,7 +338,7 @@ func TestLegacyHistoryPreservesThinking(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := NewClient(Config{BaseURL: tc.endpoint, APIKey: "test", Model: "test"})
-			body, err := json.Marshal(client.newParams(history, tc.tools, 0))
+			body, err := json.Marshal(client.newParamsWithLevel(history, tc.tools, 0, client.Thinking()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -401,7 +401,7 @@ func TestHostNamesAndExplicitThinking(t *testing.T) {
 	msgs := []Message{{Role: RoleUser, Name: SummaryName, Content: "note"}, {Role: RoleAssistant, Content: "ok"}}
 	for _, level := range []string{"on", "off"} {
 		c.SetThinking(level)
-		b, err := json.Marshal(c.newParams(msgs, []Tool{{Type: "function", Function: ToolFunction{Name: "f"}}}, 0))
+		b, err := json.Marshal(c.newParamsWithLevel(msgs, []Tool{{Type: "function", Function: ToolFunction{Name: "f"}}}, 0, c.Thinking()))
 		if err != nil || !strings.Contains(string(b), `"name":"compact-summary"`) || strings.Contains(string(b), `"reasoning_content":""`) != (level == "on") || strings.Contains(string(b), `"disabled"`) != (level == "off") {
 			t.Fatal(string(b), err)
 		}
@@ -451,7 +451,7 @@ func TestThinkingOptionsMatchRequest(t *testing.T) {
 		}
 		for _, level := range c.ThinkingOptions() {
 			c.SetThinking(level)
-			body, err := json.Marshal(c.newParams([]Message{{Role: RoleAssistant, Content: "ok", ReasoningContent: "private"}}, []Tool{{Type: "function", Function: ToolFunction{Name: "f"}}}, 0))
+			body, err := json.Marshal(c.newParamsWithLevel([]Message{{Role: RoleAssistant, Content: "ok", ReasoningContent: "private"}}, []Tool{{Type: "function", Function: ToolFunction{Name: "f"}}}, 0, c.Thinking()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -468,6 +468,50 @@ func TestThinkingOptionsMatchRequest(t *testing.T) {
 			if req["reasoning_effort"] != want || req["thinking"] != nil || strings.Contains(string(body), "reasoning_content") {
 				t.Fatal(tc.host, level, string(body))
 			}
+		}
+	}
+}
+
+type thinkingAudit struct{ start, end string }
+
+func (a *thinkingAudit) RequestStarted(ctx context.Context, info RequestInfo) context.Context {
+	a.start = info.Thinking
+	return ctx
+}
+func (a *thinkingAudit) RequestFinished(_ context.Context, info RequestInfo, _ RequestResult) {
+	a.end = info.Thinking
+}
+
+func TestRequestThinkingOverride(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Stream bool
+			Effort string `json:"reasoning_effort"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Effort != "none" {
+			t.Errorf("request %+v: %v", body, err)
+		}
+		if body.Stream {
+			sse(w, `{"choices":[{"delta":{"content":"ok"}}]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+	c := NewClient(Config{BaseURL: srv.URL, APIKey: "k", Model: "m"})
+	initial := c.Thinking()
+	for _, stream := range []bool{false, true} {
+		a := new(thinkingAudit)
+		ctx := WithRequestHook(WithThinking(t.Context(), "off"), a)
+		var err error
+		if stream {
+			_, _, err = c.ChatStream(ctx, nil, nil, nil)
+		} else {
+			_, _, err = c.ChatMax(ctx, nil, nil, 32)
+		}
+		if err != nil || a.start != "off" || a.end != "off" || c.Thinking() != initial {
+			t.Errorf("stream=%v audit=%+v default=%s err=%v", stream, a, c.Thinking(), err)
 		}
 	}
 }

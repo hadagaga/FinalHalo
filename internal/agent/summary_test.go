@@ -134,7 +134,7 @@ func TestSummaryFailureAndLimits(t *testing.T) {
 	a, db := newTestAgent(t, s)
 	sess, _ := db.NewSession("")
 	var msgs []llm.Message
-	for i := 0; i < 75; i++ {
+	for i := 0; i < 320; i++ {
 		msgs = append(msgs, llm.Message{Role: "assistant", Content: strings.Repeat("文", 300)})
 	}
 	if err := db.SaveMessages(sess.ID, msgs); err != nil {
@@ -142,9 +142,9 @@ func TestSummaryFailureAndLimits(t *testing.T) {
 	}
 	audit := newSummaryAudit()
 	// 超长归档不再静默跳过，而是按预算头尾截取预览并生成合法冷摘要请求。
-	req := a.summaryRequest(t.Context(), sess.ID, 0, 76, "", summaryMaxBytes, audit)
-	if req == nil || len(req[1].Content) > summaryMaxBytes || !strings.Contains(req[1].Content, "按预算省略中间") {
-		t.Fatalf("expected budgeted head+tail preview, got req=%v len=%d audit=%+v", req != nil, len(req[1].Content), audit)
+	req := a.summaryRequest(t.Context(), sess.ID, 0, 321, "", summaryMaxBytes, audit)
+	if req == nil || len(req[1].Content) > summaryMaxBytes || !strings.Contains(req[1].Content, "按预算省略中间") || !strings.Contains(req[1].Content, "–#") {
+		t.Fatalf("expected budgeted head+tail preview with #ID range, got req=%v len=%d audit=%+v", req != nil, len(req[1].Content), audit)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -155,7 +155,7 @@ func TestSummaryFailureAndLimits(t *testing.T) {
 	if err := a.saveCompaction(ctx, sess.ID, msgs[:12], &pr, 0, "reactive", Callbacks{}); err == nil {
 		t.Fatal("ignored cancellation")
 	}
-	pool, err := budget.NewPool(a.exploration().Limits, nil)
+	pool, err := budget.NewPool(a.Exploration().Limits, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestSummaryFailureAndLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, err := db.LoadMessages(sess.ID)
-	if err != nil || len(raw) != 76 || len(pr.Added) != 1 || len(s.summaryReqs) != 1 || !compaction.IsBoundary(raw[75]) {
+	if err != nil || len(raw) != 321 || len(pr.Added) != 1 || len(s.summaryReqs) != 1 || !compaction.IsBoundary(raw[320]) {
 		t.Fatal(len(raw), err)
 	}
 }
@@ -199,7 +199,7 @@ func TestSummaryBudgetAndPending(t *testing.T) {
 	if err := db.SaveMessages(sess.ID, msgs); err != nil {
 		t.Fatal(err)
 	}
-	lim := a.exploration().Limits
+	lim := a.Exploration().Limits
 	lim.Tokens, lim.ParentTokenReserve = 100, 10
 	low, err := budget.NewPool(lim, nil)
 	if err != nil {
@@ -210,7 +210,7 @@ func TestSummaryBudgetAndPending(t *testing.T) {
 	if note := a.archiveSummary(budget.WithExec(t.Context(), low.Parent()), sess.ID, nil, 2, audit); note != "" || audit.reason != "budget_insufficient" || len(s.summaryReqs) != 0 {
 		t.Fatal("low budget")
 	}
-	pool, err := budget.NewPool(a.exploration().Limits, nil)
+	pool, err := budget.NewPool(a.Exploration().Limits, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +233,6 @@ func TestSummaryBudgetAndPending(t *testing.T) {
 // 使用短超时验证真实超时路径与跨缺失摘要不递归行为。
 func TestSummaryTimeoutGap(t *testing.T) {
 	oldTimeout := summaryTimeout
-	summaryTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { summaryTimeout = oldTimeout })
 	logs := captureSummaryLogs(t)
 	s := newScriptable(t, contentChunks("one"), contentChunks("two"), contentChunks("three"))
@@ -241,13 +240,19 @@ func TestSummaryTimeoutGap(t *testing.T) {
 	a.comp = compaction.New(compaction.Config{ContextWindow: 60000, MaxOutputTokens: 1000, KeepRecent: 1})
 	sess, _ := db.NewSession("")
 	for i := 1; i <= 3; i++ {
+		// 只给故意阻塞的第二次请求设置短截止，正常轮次沿用生产配置。
+		summaryTimeout = oldTimeout
+		if i == 2 {
+			summaryTimeout = 300 * time.Millisecond
+		}
 		s.mu.Lock()
 		s.summaryWait = i == 2
 		s.summaryReply = fmt.Sprintf("summary-%d", i)
 		s.mu.Unlock()
+		// 用不进入摘要预览的推理内容触发归档，避免长正文脱敏占用模拟请求的截止时间。
 		seed := []llm.Message{
-			{Role: "assistant", ToolCalls: []llm.ToolCall{{Type: "function", ID: "c", Function: llm.Function{Name: "bash", Arguments: "{}"}}}},
-			{Role: "tool", Name: "bash", ToolCallID: "c", Content: fmt.Sprintf("result-%d", i) + strings.Repeat("x", 140000)},
+			{Role: "assistant", ReasoningContent: strings.Repeat("x", 140000), ToolCalls: []llm.ToolCall{{Type: "function", ID: "c", Function: llm.Function{Name: "bash", Arguments: "{}"}}}},
+			{Role: "tool", Name: "bash", ToolCallID: "c", Content: fmt.Sprintf("result-%d", i)},
 			{Role: "assistant", Content: "completed"},
 		}
 		if err := db.SaveMessages(sess.ID, seed); err != nil {
@@ -315,7 +320,7 @@ func TestSummaryAuditEdges(t *testing.T) {
 		t.Fatalf("expected strictly capped preview <= %d, got %+v", summaryMaxBytes, capped)
 	}
 	before[1].Content = prev
-	lim := a.exploration().Limits
+	lim := a.Exploration().Limits
 	lim.Tokens = int64(base*4/3 + 4*len(req) + summaryOutput)
 	lim.ParentTokenReserve = 1
 	pool, err := budget.NewPool(lim, nil)
@@ -489,16 +494,60 @@ func TestSummaryResponseAudit(t *testing.T) {
 func TestSummaryStrictMaxBytes(t *testing.T) {
 	a, db := newTestAgent(t, newScriptable(t))
 	sess, _ := db.NewSession("")
-	for i := 0; i < 60; i++ {
+	for i := 0; i < 120; i++ {
 		if err := db.SaveMessage(sess.ID, llm.Message{Role: llm.RoleAssistant, Content: strings.Repeat("y", 300)}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	audit := newSummaryAudit()
 	hugePrev := summaryHeader + strings.Repeat("p", summaryMaxBytes+5000)
-	req := a.summaryRequest(t.Context(), sess.ID, 0, 61, hugePrev, summaryMaxBytes, audit)
+	req := a.summaryRequest(t.Context(), sess.ID, 0, 121, hugePrev, summaryMaxBytes, audit)
 	if req == nil || len(req[1].Content) > summaryMaxBytes || strings.Count(req[1].Content, "[Auto Compact]") != 1 {
 		t.Fatalf("expected strict preview <= %d bytes, got len=%d", summaryMaxBytes, len(req[1].Content))
+	}
+}
+
+func TestSummaryToolHeadTailAndOmittedIDRange(t *testing.T) {
+	a, db := newTestAgent(t, newScriptable(t))
+	sess, _ := db.NewSession("")
+	longTool := "HEAD_MARKER " + strings.Repeat("ping ", 180) + "TAIL_RECEIPT ok=true count=4"
+	longArg := `{"command":"echo ` + strings.Repeat("a", 120) + ` END_ARG_MARKER"}`
+	if err := db.SaveMessages(sess.ID, []llm.Message{
+		{Role: llm.RoleAssistant, Content: "run", ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function", Function: llm.Function{Name: "bash", Arguments: longArg}}}},
+		{Role: llm.RoleTool, Name: "bash", ToolCallID: "c1", Content: longTool},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req := a.summaryRequest(t.Context(), sess.ID, 0, 3, "", summaryMaxBytes, newSummaryAudit())
+	if req == nil {
+		t.Fatal("nil summary request")
+	}
+	body := req[1].Content
+	for _, want := range []string{"HEAD_MARKER", "TAIL_RECEIPT ok=true count=4", "END_ARG_MARKER", "..."} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("summary preview missing %q:\n%s", want, body)
+		}
+	}
+	// 短于 head+tail 的 tool 消息完整保留，不插 "..."
+	short := summaryHeadTailPreview(strings.Repeat("x", summaryToolHeadRunes+summaryToolTailRunes), summaryToolHeadRunes, summaryToolTailRunes)
+	if strings.Contains(short, "...") || len(short) != summaryToolHeadRunes+summaryToolTailRunes {
+		t.Fatalf("short tool preview unexpectedly truncated: len=%d", len(short))
+	}
+	// 验证省略标记包含精确 #ID 区间
+	sess2, _ := db.NewSession("")
+	var many []llm.Message
+	for i := 0; i < 12; i++ {
+		many = append(many, llm.Message{Role: llm.RoleAssistant, Content: strings.Repeat("z", 280)})
+	}
+	if err := db.SaveMessages(sess2.ID, many); err != nil {
+		t.Fatal(err)
+	}
+	req2 := a.summaryRequest(t.Context(), sess2.ID, 0, 13, "", 1600, newSummaryAudit())
+	if req2 == nil || len(req2[1].Content) > 1600 {
+		t.Fatalf("budget exceeded: %+v", req2)
+	}
+	if !strings.Contains(req2[1].Content, "按预算省略中间 ") || !strings.Contains(req2[1].Content, "（#") || !strings.Contains(req2[1].Content, "–#") {
+		t.Fatalf("missing omitted #ID range in:\n%s", req2[1].Content)
 	}
 }
 

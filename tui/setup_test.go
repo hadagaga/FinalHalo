@@ -78,6 +78,14 @@ func TestSetupUnlock(t *testing.T) {
 	s := &setup{steps: []setupStep{unlock}}
 	s.Init()
 	s.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	s.path = "/tmp/personal.db"
+	if body := s.body(); !strings.Contains(body, "输入已有个人库口令") || !strings.Contains(body, s.path) {
+		t.Fatal(body)
+	}
+	s.fresh = true
+	if body := s.body(); !strings.Contains(body, "设置新个人库口令") || !strings.Contains(body, s.path) {
+		t.Fatal(body)
+	}
 	s.Update(pressKey(tea.KeyEnter))
 	if s.accepted {
 		t.Fatal("empty passphrase accepted")

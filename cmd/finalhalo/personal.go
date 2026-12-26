@@ -12,23 +12,18 @@ import (
 )
 
 // fill 由安装向导提供。返回错误即取消，不创建新库。
-func withPersonal(ctx context.Context, file, passphrase string, fill func(*config.Config) error, execute func(*agent.Agent, *store.Store) error) error {
-	path, err := config.PersonalPath()
-	if err != nil {
-		return err
-	}
-	_, err = os.Stat(path)
-	fresh := errors.Is(err, os.ErrNotExist)
-	if err != nil && !fresh {
-		return err
-	}
+func withPersonal(ctx context.Context, path string, fresh bool, file, passphrase string, fill func(*config.Config) error, execute func(*agent.Agent, *store.Store) error) error {
+	var err error
 	var db *store.Store
 	var body string
 	var installed bool
 	if !fresh {
 		db, err = store.OpenPersonal(path, passphrase, false)
 		if err != nil {
-			return &unlockError{err}
+			if errors.Is(err, store.ErrUnlock) {
+				return &unlockError{err}
+			}
+			return err
 		}
 		defer db.Close()
 		body, installed, err = db.Settings(ctx)
@@ -89,7 +84,7 @@ func withPersonal(ctx context.Context, file, passphrase string, fill func(*confi
 type unlockError struct{ error }
 
 func runPersonalUI(ctx context.Context, file string, execute func(*agent.Agent, *store.Store) error) error {
-	path, err := config.PersonalPath()
+	path, fresh, err := config.PersonalPath()
 	if err != nil {
 		return err
 	}
@@ -97,12 +92,12 @@ func runPersonalUI(ctx context.Context, file string, execute func(*agent.Agent, 
 	for {
 		pass := ""
 		if os.Getenv("FINALHALO_DB_KEY") == "" {
-			pass, err = tui.ReadPassphrase(ctx, retry)
+			pass, err = tui.ReadPassphrase(ctx, path, fresh, retry)
 			if err != nil {
 				return err
 			}
 		}
-		err = withPersonal(ctx, file, pass, func(d *config.Config) error {
+		err = withPersonal(ctx, path, fresh, file, pass, func(d *config.Config) error {
 			return tui.Install(ctx, d, path, pass)
 		}, execute)
 		if _, failed := err.(*unlockError); !failed || pass == "" {

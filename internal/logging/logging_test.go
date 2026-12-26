@@ -155,3 +155,20 @@ func TestReinitDisablesFile(t *testing.T) {
 		t.Fatal(string(data), err)
 	}
 }
+
+func TestCredentialRedaction(t *testing.T) {
+	for _, secret := range []string{"pk-" + strings.Repeat("a", 24), "AKIA" + strings.Repeat("B", 16), "ghp_" + strings.Repeat("c", 36), "xoxb-1234567890-1234567890-abcdefghijklmnop"} {
+		if strings.Contains(Preview("test "+secret, 120), secret) {
+			t.Errorf("unmasked prefix %s", secret[:3])
+		}
+	}
+	var buf bytes.Buffer
+	l := WriterLogger(&buf, "info")
+	l.Info("safe", "FINALHALO_DB_KEY", "private-value", "args", `{"api_key":"private-json"}`, "err", errors.New("FINALHALO_DB_KEY='private phrase'"), "cmd", `{"cmd":"export FINALHALO_DB_KEY=\"private space\""}`)
+	if strings.Contains(buf.String(), "private") || !strings.Contains(buf.String(), "REDACTED") {
+		t.Fatal("credential in log")
+	}
+	if Redact("pk-short api_key_count=3") != "pk-short api_key_count=3" {
+		t.Fatal("unrelated text masked")
+	}
+}

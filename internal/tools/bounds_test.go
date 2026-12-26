@@ -256,3 +256,23 @@ func TestLargeSkippedLines(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+func BenchmarkReadFirstPage(b *testing.B) {
+	src := strings.Repeat("123456789abcdef\n", 1<<20)
+	b.SetBytes(int64(len(src)))
+	b.ReportAllocs()
+	for b.Loop() {
+		readText(b.Context(), strings.NewReader(src), 1, 1, 50, 30000)
+	}
+}
+
+func TestPageTailCount(t *testing.T) {
+	for _, tail := range []string{"", "\n", "x", "x\n", "x\n\n"} {
+		raw := "first\n" + strings.Repeat("a\n", 8192) + tail
+		r := readText(t.Context(), strings.NewReader(raw), 1, 1, 1, 100)
+		want := strings.Count(strings.TrimSuffix(raw, "\n"), "\n") + 1
+		if r.Output != readHeader(want, 1, 1)+"\n     1\tfirst" {
+			t.Fatalf("%q: %+v", tail, r)
+		}
+	}
+}

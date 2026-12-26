@@ -9,14 +9,11 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/hadagaga/FinalHalo/internal/agent"
-	"github.com/hadagaga/FinalHalo/internal/compaction"
 	"github.com/hadagaga/FinalHalo/internal/config"
 	"github.com/hadagaga/FinalHalo/internal/logging"
 	"github.com/hadagaga/FinalHalo/internal/store"
-	"github.com/hadagaga/FinalHalo/internal/tools"
 	"github.com/hadagaga/FinalHalo/tui"
 )
 
@@ -54,6 +51,12 @@ func run(ctx context.Context, args []string) int {
 	}
 	if len(args) > 0 && args[0] == "run" {
 		return runTask(ctx, args[1:], os.Stdin, os.Stdout, os.Stderr)
+	}
+	if len(args) > 0 && args[0] == "serve" {
+		return serve(ctx, args[1:], os.Stdout, os.Stderr)
+	}
+	if len(args) > 0 && args[0] == "skill" {
+		return runSkillCLI(ctx, args[1:], os.Stdout, os.Stderr)
 	}
 	fs := flag.NewFlagSet("finalhalo", flag.ContinueOnError)
 	fs.Usage = func() { printMainHelp(os.Stderr) }
@@ -100,6 +103,8 @@ func printMainHelp(w *os.File) {
 用法:
   finalhalo [交互选项]                      启动终端交互界面 (TUI)
   finalhalo run [运行选项] [任务文本]        非交互式执行单次任务（省略文本时从 stdin 读取）
+  finalhalo serve [选项]                    启动外部调度 HTTP/SSE 服务（默认 127.0.0.1:7878）
+  finalhalo skill <search|list|index|info>  检索、列举或构建本地技能目录快照
   finalhalo db export SOURCE DEST           导出加密数据库的明文 SQLite 快照
   finalhalo help | --help | -h              显示本使用手册
   finalhalo --version                       显示版本信息
@@ -170,24 +175,7 @@ func startAgent(cfg config.Config, db *store.Store, execute func(*agent.Agent, *
 		"log_file", cfg.Log.File,
 	)
 
-	tools.SetConfig(tools.Config{
-		DataDir:       cfg.Paths.DataDir,
-		MemoryDir:     cfg.Paths.MemoryDir,
-		ToolDir:       cfg.Paths.ToolDir,
-		SkillsDir:     cfg.Paths.SkillsDir,
-		MaxToolOutput: cfg.Tools.MaxToolOutput,
-		ExecTimeout:   time.Duration(cfg.Tools.ExecTimeout) * time.Second,
-		MaxReadLines:  cfg.Tools.MaxReadLines,
-		MaxSubagents:  cfg.Subagent.MaxConcurrent,
-	})
-
-	client := cfg.Client()
-	comp := compaction.New(compaction.Config{
-		ContextWindow:   cfg.Context.ContextWindow,
-		MaxOutputTokens: cfg.Context.MaxOutputTokens,
-		KeepRecent:      cfg.Context.KeepRecent,
-	})
-	a := agent.New(client, db, comp)
+	a := agent.NewConfigured(cfg, db)
 	if err := a.LoadPrompts(); err != nil {
 		return fmt.Errorf("读取个人提示词失败: %w", err)
 	}

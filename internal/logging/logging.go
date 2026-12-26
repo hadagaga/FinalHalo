@@ -44,6 +44,9 @@ func init() {
 }
 
 func redactAttr(_ []string, a slog.Attr) slog.Attr {
+	if credentialAttr.MatchString(a.Key) {
+		return slog.String(a.Key, "[REDACTED]")
+	}
 	switch a.Value.Kind() {
 	case slog.KindString:
 		return slog.String(a.Key, Redact(a.Value.String()))

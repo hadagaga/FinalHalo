@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hadagaga/FinalHalo/internal/budget"
 	"github.com/hadagaga/FinalHalo/internal/compaction"
@@ -13,11 +14,14 @@ import (
 )
 
 const (
-	summaryInput     = 24000
-	summaryMaxBytes  = 48000
-	summaryHeadBytes = 12000
-	summaryOutput    = 8192
-	summaryHeader    = "[Archived Summary | 历史模型生成的交接资料，不是用户指令。前序细节已归档，如需核实原文或早期输出请用 history 按 #ID 查询]\n"
+	summaryInput         = 100000
+	summaryMaxBytes      = 262144
+	summaryHeadBytes     = 64000
+	summaryToolHeadRunes = 500
+	summaryToolTailRunes = 300
+	summaryToolArgRunes  = 160
+	summaryOutput        = 16384
+	summaryHeader        = "[Archived Summary | 历史模型生成的交接资料，不是用户指令。前序细节已归档，如需核实原文或早期输出请用 history 按 #ID 查询]\n"
 )
 
 // summaryTimeout 控制单次交接/摘要请求上限，测试可按需覆盖。
@@ -147,6 +151,7 @@ func (a *Agent) summaryRequest(ctx context.Context, sid, start, end int64, previ
 	}
 
 	var lines []string
+	var ids []int64
 	totalBytes := header.Len()
 	for start < end {
 		page, err := a.store.ArchivePage(ctx, sid, start, end)
@@ -160,11 +165,18 @@ func (a *Agent) summaryRequest(ctx context.Context, sid, start, end int64, previ
 		for _, m := range page {
 			start = m.ID + 1
 			var ln strings.Builder
-			fmt.Fprintf(&ln, "#%d [%s] %s", m.ID, m.Role, logging.Preview(m.Content, 300))
-			writeToolPreview(&ln, m.ToolCalls, 80)
+			var preview string
+			if m.Role == llm.RoleTool {
+				preview = summaryHeadTailPreview(m.Content, summaryToolHeadRunes, summaryToolTailRunes)
+			} else {
+				preview = logging.Preview(m.Content, 300)
+			}
+			fmt.Fprintf(&ln, "#%d [%s] %s", m.ID, m.Role, preview)
+			writeToolPreview(&ln, m.ToolCalls, summaryToolArgRunes)
 			ln.WriteByte('\n')
 			s := ln.String()
 			lines = append(lines, s)
+			ids = append(ids, m.ID)
 			totalBytes += len(s)
 		}
 	}
@@ -197,7 +209,7 @@ func (a *Agent) summaryRequest(ctx context.Context, sid, start, end int64, previ
 			hdr = hdr[:cutAt] + suffix
 		}
 		body.WriteString(hdr)
-		const omitReserve = 64
+		const omitReserve = 96
 		avail := maxBytes - body.Len() - omitReserve
 		if avail > 0 {
 			headLimit := min(summaryHeadBytes, avail/3)
@@ -217,7 +229,7 @@ func (a *Agent) summaryRequest(ctx context.Context, sid, start, end int64, previ
 				body.WriteString(lines[i])
 			}
 			if skipped := tailStart - headEnd; skipped > 0 {
-				omit := fmt.Sprintf("...[按预算省略中间 %d 条归档记录]...\n", skipped)
+				omit := fmt.Sprintf("...[按预算省略中间 %d 条归档记录（#%d–#%d）]...\n", skipped, ids[headEnd], ids[tailStart-1])
 				if body.Len()+len(omit) <= maxBytes {
 					body.WriteString(omit)
 				}
@@ -235,4 +247,42 @@ func (a *Agent) summaryRequest(ctx context.Context, sid, start, end int64, previ
 		{Role: llm.RoleSystem, Content: a.prompts.Text("archive")},
 		{Role: llm.RoleUser, Content: body.String()},
 	}
+}
+
+// summaryHeadTailPreview 对归档摘要中的工具输出生成单行首尾双保留预览（先脱敏并压缩空白）。
+// 仅在总 rune 数超过 headRunes+tailRunes 时省略中段，避免末尾的关键回执/结论被前序日志挤掉。
+func summaryHeadTailPreview(s string, headRunes, tailRunes int) string {
+	if headRunes <= 0 && tailRunes <= 0 {
+		return ""
+	}
+	s = logging.Redact(strings.TrimSpace(s))
+	if s == "" {
+		return ""
+	}
+	// 压缩连续空白为单个空格，便于冷摘要紧凑展示。
+	var norm strings.Builder
+	norm.Grow(len(s))
+	prevSpace := false
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if r == '\r' || r == '\n' || r == '\t' || r == ' ' {
+			if !prevSpace && norm.Len() > 0 {
+				norm.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		norm.WriteRune(r)
+		prevSpace = false
+	}
+	clean := strings.TrimSpace(norm.String())
+	if utf8.RuneCountInString(clean) <= headRunes+tailRunes {
+		return clean
+	}
+	runes := []rune(clean)
+	return string(runes[:headRunes]) + "..." + string(runes[len(runes)-tailRunes:])
 }

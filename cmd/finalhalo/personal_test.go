@@ -52,22 +52,22 @@ data_dir="work"
 		}
 		return nil
 	}
-	if err := withPersonal(ctx, "", "", func(*config.Config) error { return context.Canceled }, check); !errors.Is(err, context.Canceled) {
+	if err := openTestPersonal(ctx, "", "", func(*config.Config) error { return context.Canceled }, check); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
 		t.Fatal("created on cancel")
 	}
-	if err := withPersonal(ctx, file, "", nil, check); err != nil {
+	if err := openTestPersonal(ctx, file, "", nil, check); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
-	if err := withPersonal(ctx, file, "", nil, check); err == nil || !strings.Contains(err.Error(), "已安装") {
+	if err := openTestPersonal(ctx, file, "", nil, check); err == nil || !strings.Contains(err.Error(), "已安装") {
 		t.Fatal(err)
 	}
-	if err := withPersonal(ctx, "", "", nil, check); err != nil || calls != 2 {
+	if err := openTestPersonal(ctx, "", "", nil, check); err != nil || calls != 2 {
 		t.Fatal(calls, err)
 	}
 	dst := filepath.Join(dir, "snapshot")
@@ -79,7 +79,7 @@ data_dir="work"
 	}
 	t.Setenv("FINALHALO_API_KEY", "")
 	t.Setenv("FINALHALO_MODEL", "")
-	if err := withPersonal(ctx, "", "", nil, func(_ *agent.Agent, s *store.Store) error {
+	if err := openTestPersonal(ctx, "", "", nil, func(_ *agent.Agent, s *store.Store) error {
 		body, _, e := s.Settings(ctx)
 		c, ce := config.PersonalConfig(body, dbPath)
 		if e != nil || ce != nil || c.LLM.Model != "stored" || c.LLM.APIKey != "personal-secret" {
@@ -103,12 +103,78 @@ func TestPersonalInvalidFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		err := withPersonal(t.Context(), file, "", nil, func(*agent.Agent, *store.Store) error { t.Fatal("unexpected launch"); return nil })
+		err := openTestPersonal(t.Context(), file, "", nil, func(*agent.Agent, *store.Store) error { t.Fatal("unexpected launch"); return nil })
 		if err == nil || strings.Contains(err.Error(), "secret-value") {
 			t.Fatal("invalid file accepted or secret disclosed")
 		}
 		if _, err := os.Stat(db); !os.IsNotExist(err) {
 			t.Fatal("created database on invalid file")
 		}
+	}
+}
+
+func openTestPersonal(ctx context.Context, file, pass string, fill func(*config.Config) error, execute func(*agent.Agent, *store.Store) error) error {
+	path, fresh, err := config.PersonalPath()
+	if err != nil {
+		return err
+	}
+	return withPersonal(ctx, path, fresh, file, pass, fill, execute)
+}
+
+func TestPersonalLegacyPlaintext(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("FINALHALO_DB", "")
+	t.Setenv("FINALHALO_DB_KEY", "")
+	t.Setenv("FINALHALO_LOG_FILE", "none")
+	dir := filepath.Join(home, ".finalhalo")
+	old := filepath.Join(dir, "finalhalo.db")
+	alt := filepath.Join(dir, "personal.db")
+	db, err := store.Open(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	before, err := os.ReadFile(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(fresh bool) {
+		p, f, e := config.PersonalPath()
+		if e != nil || p != alt || f != fresh {
+			t.Fatal(p, f, e)
+		}
+	}
+	check(true)
+	fill := func(c *config.Config) error { c.LLM.Model = "test"; c.LLM.BaseURL = "https://example.org"; return nil }
+	calls := 0
+	run := func(*agent.Agent, *store.Store) error { calls++; return nil }
+	if e := openTestPersonal(t.Context(), "", "test", fill, run); e != nil {
+		t.Fatal(e)
+	}
+	check(false)
+	var unlock *unlockError
+	if e := openTestPersonal(t.Context(), "", "wrong", nil, run); !errors.As(e, &unlock) {
+		t.Fatalf("unexpected error %v", e)
+	}
+	if e := openTestPersonal(t.Context(), "", "test", nil, run); e != nil || calls != 2 {
+		t.Fatal(e, calls)
+	}
+	t.Setenv("FINALHALO_DB", old)
+	if _, _, e := config.PersonalPath(); e == nil || !strings.Contains(e.Error(), "明文") {
+		t.Fatal(e)
+	}
+	after, e := os.ReadFile(old)
+	if e != nil || string(before) != string(after) {
+		t.Fatal("legacy database changed", e)
+	}
+	t.Setenv("FINALHALO_DB", "")
+	if e := os.Rename(old, old+".bak"); e != nil {
+		t.Fatal(e)
+	}
+	check(false)
+	t.Setenv("FINALHALO_DB", dir)
+	if _, _, e := config.PersonalPath(); e == nil {
+		t.Fatal("accepted directory")
 	}
 }

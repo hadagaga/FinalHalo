@@ -2,6 +2,8 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -10,15 +12,58 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-func PersonalPath() (string, error) {
-	if path := strings.TrimSpace(os.Getenv("FINALHALO_DB")); path != "" {
-		return filepath.Abs(path)
+// PersonalPath 只读检查文件头。旧明文库不参与加密安装，也不自动迁移。
+func PersonalPath() (path string, fresh bool, err error) {
+	explicit := strings.TrimSpace(os.Getenv("FINALHALO_DB"))
+	if explicit != "" {
+		path, err = filepath.Abs(explicit)
+		if err != nil {
+			return "", false, err
+		}
+	} else {
+		home, e := os.UserHomeDir()
+		if e != nil {
+			return "", false, e
+		}
+		path = filepath.Join(home, ".finalhalo", "finalhalo.db")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
+	for {
+		info, e := os.Stat(path)
+		if errors.Is(e, os.ErrNotExist) {
+			// 旧库移走后仍应能找到先前创建的个人库。
+			if explicit == "" && filepath.Base(path) == "finalhalo.db" {
+				alt := filepath.Join(filepath.Dir(path), "personal.db")
+				if _, e := os.Lstat(alt); !errors.Is(e, os.ErrNotExist) {
+					path = alt
+					continue
+				}
+			}
+			return path, true, nil
+		}
+		if e != nil {
+			return "", false, e
+		}
+		if !info.Mode().IsRegular() || info.Size() < 16 {
+			return "", false, fmt.Errorf("个人库不是普通文件或文件过短，请检查 %s 或指定 FINALHALO_DB", path)
+		}
+		f, e := os.Open(path)
+		if e != nil {
+			return "", false, e
+		}
+		var head [16]byte
+		_, e = io.ReadFull(f, head[:])
+		f.Close()
+		if e != nil {
+			return "", false, e
+		}
+		if string(head[:]) != "SQLite format 3\x00" {
+			return path, false, nil
+		}
+		if explicit != "" || filepath.Base(path) == "personal.db" {
+			return "", false, fmt.Errorf("%s 是明文 SQLite 库，请用 FINALHALO_DB 指向其他个人库路径", path)
+		}
+		path = filepath.Join(filepath.Dir(path), "personal.db")
 	}
-	return filepath.Join(home, ".finalhalo", "finalhalo.db"), nil
 }
 
 // Draft 保留缺项供向导填写，不搜索默认文件，不合并环境变量。
@@ -81,9 +126,7 @@ func PersonalConfig(body, db string) (Config, error) {
 	if err := c.validatePersonal(); err != nil {
 		return Config{}, err
 	}
-	applyEnv(&c)
-	applyDefaults(&c)
-	resolvePaths(&c)
+	c = c.Resolved()
 	c.Paths.DBFile = db
 	return c, c.validatePersonal()
 }

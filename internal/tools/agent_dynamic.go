@@ -53,7 +53,7 @@ func agentTool(isSubagent bool) llm.Tool {
 				"properties": map[string]any{"op": map[string]any{"type": "string", "enum": []string{"budget"}}}},
 		}}
 	}
-	leaseSchema := map[string]any{"type": "object", "description": "资源授权：tokens=Token 预算上限, seconds=租约秒数（均须为正整数；不限制请求次数与工具次数）",
+	leaseSchema := map[string]any{"type": "object", "description": "资源授权：tokens=累计 Token 预算上限（按每轮 prompt+completion 累计扣减，多轮子任务建议起步 200000–500000，并按 op=budget 可授权余额留足余量）, seconds=租约秒数（均须为正整数；不限制请求次数与工具次数）",
 		"required": []string{"tokens", "seconds"},
 		"properties": map[string]any{
 			"tokens":  map[string]any{"type": "integer", "minimum": 1},
@@ -70,7 +70,7 @@ func agentTool(isSubagent bool) llm.Tool {
 			"op=budget 查询余额、子代理租约、单次租约上限、并发槽位和累计创建数上限；spawn(task,lease) 创建; status 查询本任务全部子执行的真实用量与剩余; wait(session?,wait_sec) 有界等待状态变化;" +
 			"extend(session,execution_id,lease_version,delta) 运行中追加; withdraw(...) 撤回未用授权并使其进入 budget_wait; " +
 			"resume(session,execution_id,lease_version,lease) 对 budget_wait 的子代理发放新租约并继续原探索; cancel 默认 force 立即终止；mode=graceful 请求运行中子代理在下个安全边界用剩余租约交接一次，结果见事件或日志。" +
-			"子代理看不到当前对话。",
+			"租约按每轮 prompt+completion 累计扣减；耗尽或到期进入 budget_wait 仅暂停而非失败，可用 op=resume 续租继续。子代理看不到当前对话。",
 		Parameters: map[string]any{
 			"type": "object", "required": []string{"op"},
 			"properties": map[string]any{
