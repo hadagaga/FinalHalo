@@ -271,10 +271,32 @@ func (a *Agent) RunSubagent(ctx context.Context, sessionID int64, task string) (
 }
 
 func toolDefs(enabled, isSubagent bool) []llm.Tool {
+	return toolDefsWithOptions(enabled, isSubagent, true)
+}
+
+func toolDefsWithOptions(enabled, isSubagent, allowSubagents bool) []llm.Tool {
 	if !enabled {
 		return nil
 	}
-	return tools.DefinitionsFor(isSubagent)
+	return tools.DefinitionsWithOptions(isSubagent, allowSubagents)
+}
+
+type toolPolicy struct {
+	allowTools     bool
+	allowSubagents bool
+	allowed        map[string]bool
+}
+
+func newToolPolicy(p prompt.Profile, isSub bool, defs []llm.Tool) toolPolicy {
+	allowed := make(map[string]bool, len(defs))
+	for _, d := range defs {
+		allowed[d.Function.Name] = true
+	}
+	return toolPolicy{
+		allowTools:     p.ToolCall,
+		allowSubagents: !isSub && !p.DisableSubagents,
+		allowed:        allowed,
+	}
 }
 
 // LoadPrompts 仅在启动时调用，主子会话共用同一份只读快照。
@@ -313,9 +335,32 @@ func (a *Agent) systemPrompt(p prompt.Profile, isSubagent bool) string {
 	return a.prompts.Text(prompt.DefaultName)
 }
 
-// execCalls 执行一批工具调用，返回对应的 tool 结果消息。
-// sessionID > 0 时启用会话隔离；RunOnce（sessionID=0）不隔离。持久化由调用方决定。
+func (a *Agent) systemPromptFor(promptName string, p prompt.Profile, isSubagent bool) string {
+	if isSubagent && p.ToolCall {
+		return a.prompts.Text("subagent")
+	}
+	if p.Once {
+		return p.Prompt
+	}
+	name := strings.TrimSpace(promptName)
+	if name == "" || name == prompt.DefaultName {
+		return a.systemPrompt(p, isSubagent)
+	}
+	if text := strings.TrimSpace(a.prompts.Text(name)); text != "" {
+		return text
+	}
+	return p.Prompt
+}
+
+// execCalls 以默认全工具策略执行一批工具调用（保留供内部测试调用）。
 func (a *Agent) execCalls(ctx context.Context, sessionID int64, calls []llm.ToolCall, cb Callbacks) []llm.Message {
+	defs := append(toolDefs(true, tools.IsSubagent(ctx)), historyTool(), skillTool())
+	return a.execCallsWithPolicy(ctx, sessionID, calls, newToolPolicy(prompt.Get(prompt.DefaultName), tools.IsSubagent(ctx), defs), cb)
+}
+
+// execCallsWithPolicy 按给定权限策略执行一批工具调用，返回对应的 tool 结果消息。
+// sessionID > 0 时启用会话隔离；RunOnce（sessionID=0）不隔离。持久化由调用方决定。
+func (a *Agent) execCallsWithPolicy(ctx context.Context, sessionID int64, calls []llm.ToolCall, policy toolPolicy, cb Callbacks) []llm.Message {
 	toolCtx := tools.WithSubagentRunner(ctx, a)
 	expanded := make(map[int64]bool)
 	out := make([]llm.Message, 0, len(calls))
@@ -333,6 +378,20 @@ func (a *Agent) execCalls(ctx context.Context, sessionID int64, calls []llm.Tool
 		}
 		if cb.OnToolCall != nil {
 			cb.OnToolCall(call.Function.Name, call.Function.Arguments)
+		}
+		if !policy.allowTools || !policy.allowed[call.Function.Name] {
+			reason := "PERMISSION_DENIED: 当前运行配置禁止调用该工具或派生子代理，未执行，无副作用。"
+			if call.Function.Name == tools.Agent && !policy.allowSubagents {
+				reason = "PERMISSION_DENIED: 当前运行配置禁止使用 agent / 派生子代理，未执行，无副作用。"
+			}
+			log.Warn("工具调用被权限策略拒绝", "event", "tool.permission_denied", "tool", call.Function.Name, "tool_call_id", call.ID)
+			infra.ToolDenied(ctx, sessionID, call.Function.Name, call.ID, call.Function.Arguments, reason)
+			res := tools.Failure(call.Function.Name, reason)
+			if cb.OnToolRes != nil {
+				cb.OnToolRes(call.Function.Name, false, res.Output)
+			}
+			out = append(out, pair(call, res))
+			continue
 		}
 		if ex != nil {
 			if ctx.Err() != nil {
@@ -357,7 +416,20 @@ func (a *Agent) execCalls(ctx context.Context, sessionID int64, calls []llm.Tool
 				continue
 			}
 		}
-		toolRec := infra.ToolStarted(ctx, sessionID, call.Function.Name, call.ID, call.Function.Arguments)
+		toolRec, startErr := infra.ToolStarted(ctx, sessionID, call.Function.Name, call.ID, call.Function.Arguments)
+		if startErr != nil {
+			if ex != nil {
+				ex.SettleTools(1)
+			}
+			reason := "PERSIST_ERROR: 工具执行意图落盘失败，工具未执行，无副作用。"
+			log.Error("工具执行意图落盘失败，阻止执行", "event", "tool.persist_denied", "tool", call.Function.Name, "tool_call_id", call.ID, "err", startErr)
+			res := tools.Failure(call.Function.Name, reason)
+			if cb.OnToolRes != nil {
+				cb.OnToolRes(call.Function.Name, false, res.Output)
+			}
+			out = append(out, pair(call, res))
+			continue
+		}
 		res := a.executeTool(toolCtx, sessionID, call, ex, expanded)
 		infra.ToolFinished(ctx, sessionID, toolRec, res.Output, res.Error)
 		if cb.OnToolRes != nil {
@@ -388,7 +460,16 @@ func (a *Agent) executeTool(ctx context.Context, sessionID int64, call llm.ToolC
 	if call.Function.Name == "skill" {
 		return a.skill(ctx, sessionID, call)
 	}
-	return tools.Execute(ctx, sessionID, call.Function.Name, call.Function.Arguments)
+	res := tools.Execute(ctx, sessionID, call.Function.Name, call.Function.Arguments)
+	if call.Function.Name == tools.Agent && res.Error == "" {
+		var in struct {
+			Op string `json:"op"`
+		}
+		if json.Unmarshal([]byte(call.Function.Arguments), &in) == nil && strings.EqualFold(strings.TrimSpace(in.Op), "spawn") {
+			infra.RecordSubagentSpawn(ctx)
+		}
+	}
+	return res
 }
 
 func emitError(cb Callbacks, err error) {
@@ -445,11 +526,11 @@ func (a *Agent) run(ctx context.Context, sessionID int64, userText, promptName s
 
 	p := prompt.Get(promptName)
 
-	// 工具型根 Run 默认创建任务级账本并启用动态租约（子 Run 沿用 context 中的账本）。
+	// 持续会话根 Run（含无工具的 controller 与 single_agent）统一创建任务级账本并约束 Token/墙钟。
 	var pool *budget.Pool
 	if ex := budget.FromContext(ctx); ex != nil {
 		pool = ex.Pool()
-	} else if p.ToolCall && !tools.IsSubagent(ctx) {
+	} else if !p.Once && !tools.IsSubagent(ctx) {
 		lim := x.Limits
 		np, perr := budget.NewPool(lim, nil)
 		if perr != nil {
@@ -494,6 +575,10 @@ func (a *Agent) run(ctx context.Context, sessionID int64, userText, promptName s
 	}
 
 	userMsg := llm.Message{Role: llm.RoleUser, Content: userText}
+	if !p.ToolCall && !p.Once {
+		// controller 各批次输入属周期性观测状态，标记非空 Name 以便 Auto 归档进摘要而非永久堆叠。
+		userMsg.Name = "controller-input"
+	}
 	if err := a.store.SaveMessageID(sessionID, &userMsg); err != nil {
 		log.Error("保存用户消息失败", "event", "run.persist_error", "phase", "user_msg", "err", err)
 		emitError(cb, err)
@@ -516,7 +601,7 @@ func (a *Agent) run(ctx context.Context, sessionID int64, userText, promptName s
 	// working 是发给模型的视图（system + 最后 boundary 之后的 API 视图），
 	// 随循环增长；完整历史只存在于 store。
 	isSub := tools.IsSubagent(ctx)
-	sysContent := a.systemPrompt(p, isSub)
+	sysContent := a.systemPromptFor(promptName, p, isSub)
 	if p.ToolCall && !p.Once && !isSub && sessionID > 0 {
 		snap, serr := a.store.GetSessionBootstrap(sessionID)
 		if serr != nil {
@@ -535,13 +620,15 @@ func (a *Agent) run(ctx context.Context, sessionID int64, userText, promptName s
 		}
 	}
 	sysMsg := llm.Message{Role: llm.RoleSystem, Content: sysContent}
-	defs := toolDefs(p.ToolCall, isSub)
+	allowSubagents := !isSub && !p.DisableSubagents
+	defs := toolDefsWithOptions(p.ToolCall, isSub, allowSubagents)
 	if p.ToolCall && !p.Once {
 		defs = append(defs, historyTool())
 		if cat := loadSessionSkills(sessionID); cat != nil && len(cat.Skills) > 0 {
 			defs = append(defs, skillTool())
 		}
 	}
+	policy := newToolPolicy(p, isSub, defs)
 	overhead := fixedOverhead(sysMsg, defs)
 	working := append([]llm.Message{sysMsg}, compaction.APIView(history)...)
 	compaction.BoundUsers(working)
@@ -584,10 +671,17 @@ func (a *Agent) run(ctx context.Context, sessionID int64, userText, promptName s
 	reactiveCount := 0
 	for i := 0; pool != nil || i < maxUnbudgetedIterations; i++ {
 		ctx = infra.BeginIteration(ctx, sessionID, i+1)
-		if gerr := infra.Gate(ctx, "turn"); gerr != nil {
+		if corr, pid, gerr := infra.GateCorrection(ctx, "turn"); gerr != nil {
 			log.Warn("运行在安全边界终止", "event", "run.gate_stop", "iter", i+1, "point", "turn", "err", gerr)
 			emitError(cb, gerr)
 			return "", gerr
+		} else if corr != "" {
+			cm, cerr := a.persistCorrection(ctx, sessionID, corr, "turn", pid)
+			if cerr != nil {
+				emitError(cb, cerr)
+				return "", cerr
+			}
+			working = append(working, cm)
 		}
 		if pool != nil && !isSub {
 			// 根作用域内的通知仅进入临时请求视图。
@@ -631,10 +725,17 @@ func (a *Agent) run(ctx context.Context, sessionID int64, userText, promptName s
 			return "", err
 		}
 
-		if gerr := infra.Gate(ctx, "pre_request"); gerr != nil {
+		if corr, pid, gerr := infra.GateCorrection(ctx, "pre_request"); gerr != nil {
 			log.Warn("运行在安全边界终止", "event", "run.gate_stop", "iter", i+1, "point", "pre_request", "err", gerr)
 			emitError(cb, gerr)
 			return "", gerr
+		} else if corr != "" {
+			cm, cerr := a.persistCorrection(ctx, sessionID, corr, "pre_request", pid)
+			if cerr != nil {
+				emitError(cb, cerr)
+				return "", cerr
+			}
+			working = append(working, cm)
 		}
 		if pre.summarySaved {
 			lastSummaryIter = i
@@ -765,9 +866,19 @@ func (a *Agent) run(ctx context.Context, sessionID int64, userText, promptName s
 			return reply.Content, nil
 		}
 
+		// 无工具配置（如 controller）收到伪造工具调用：全部拒绝落库后直接中止，不执行且不回灌 role=tool。
+		if !policy.allowTools {
+			for _, call := range reply.ToolCalls {
+				infra.ToolDenied(ctx, sessionID, call.Function.Name, call.ID, call.Function.Arguments, "PERMISSION_DENIED: 当前运行配置禁止调用本地工具，未执行，无副作用。")
+			}
+			err := fmt.Errorf("PERMISSION_DENIED: 当前运行配置(%s)禁止调用本地工具", promptName)
+			emitError(cb, err)
+			return "", err
+		}
+
 		// 有工具调用：执行完成后再将 assistant(tool_calls) 与全部 tool 结果单事务原子落盘，避免中断留下悬空调用。
 		toolsT0 := time.Now()
-		toolMsgs := a.execCalls(ctx, sessionID, reply.ToolCalls, cb)
+		toolMsgs := a.execCallsWithPolicy(ctx, sessionID, reply.ToolCalls, policy, cb)
 		toolErrs, totalOutBytes, maxOutBytes := 0, 0, 0
 		newImages, newImageBytes := 0, 0
 		for _, tm := range toolMsgs {
@@ -863,11 +974,13 @@ func (a *Agent) RunOnce(ctx context.Context, userText, promptName string, cb Cal
 	log.Info("RunOnce 开始", "event", "run_once.start", "prompt", promptName, "user_bytes", len(userText))
 
 	isSub := tools.IsSubagent(ctx)
+	defs := toolDefs(p.ToolCall, isSub)
+	policy := newToolPolicy(p, isSub, defs)
 	msgs := []llm.Message{
-		{Role: llm.RoleSystem, Content: a.systemPrompt(p, isSub)},
+		{Role: llm.RoleSystem, Content: a.systemPromptFor(promptName, p, isSub)},
 		{Role: llm.RoleUser, Content: userText},
 	}
-	reply, _, err := a.llm.ChatStream(ctx, msgs, toolDefs(p.ToolCall, isSub), cb.OnDelta)
+	reply, _, err := a.llm.ChatStream(ctx, msgs, defs, cb.OnDelta)
 	if err != nil {
 		log.Warn("RunOnce 失败", "event", "run_once.finish", "prompt", promptName, "duration_ms", time.Since(t0).Milliseconds(), "err", err)
 		emitError(cb, err)
@@ -881,9 +994,17 @@ func (a *Agent) RunOnce(ctx context.Context, userText, promptName string, cb Cal
 		}
 		return reply.Content, nil
 	}
+	if !policy.allowTools {
+		for _, call := range reply.ToolCalls {
+			infra.ToolDenied(ctx, 0, call.Function.Name, call.ID, call.Function.Arguments, "PERMISSION_DENIED: 当前运行配置禁止调用本地工具，未执行，无副作用。")
+		}
+		err := fmt.Errorf("PERMISSION_DENIED: 当前运行配置(%s)禁止调用本地工具", promptName)
+		emitError(cb, err)
+		return "", err
+	}
 
 	// 单请求语义：工具执行一次，结果直接返回，不回灌二次请求。
-	toolMsgs := a.execCalls(ctx, 0, reply.ToolCalls, cb)
+	toolMsgs := a.execCallsWithPolicy(ctx, 0, reply.ToolCalls, policy, cb)
 	var b strings.Builder
 	b.WriteString("[单请求模式：模型请求了工具调用，以下为执行结果]\n")
 	for i, m := range toolMsgs {
@@ -1037,9 +1158,27 @@ func (a *Agent) chat(ctx context.Context, comp *compaction.Compactor, sessionID 
 		return reply, ptok, working, compactOutcome{fired: true}, err
 	}
 	retryView := append([]llm.Message{working[0]}, pr.Msgs...)
+	if corr, pid, gerr := infra.GateCorrection(ctx, "pre_request"); gerr != nil {
+		return reply, ptok, retryView, compactOutcome{fired: true, summarySaved: len(pr.Added) > 1}, gerr
+	} else if corr != "" {
+		cm, cerr := a.persistCorrection(ctx, sessionID, corr, "pre_request", pid)
+		if cerr != nil {
+			return reply, ptok, retryView, compactOutcome{fired: true, summarySaved: len(pr.Added) > 1}, cerr
+		}
+		retryView = append(retryView, cm)
+	}
 	*anchor = tokenAnchor{}
 	rReply, rPtok, rErr := send(retryView)
 	return rReply, rPtok, retryView, compactOutcome{fired: true, summarySaved: len(pr.Added) > 1}, rErr
+}
+
+func (a *Agent) persistCorrection(ctx context.Context, sessionID int64, text, point, pauseID string) (llm.Message, error) {
+	msg := llm.Message{Role: llm.RoleUser, Name: "supervisor-correction", Content: text}
+	if err := a.store.SaveMessageID(sessionID, &msg); err != nil {
+		return llm.Message{}, fmt.Errorf("保存监督纠偏消息失败: %w", err)
+	}
+	infra.RecordCorrectionInjected(ctx, sessionID, msg.ID, point, pauseID)
+	return msg, nil
 }
 
 func (a *Agent) saveCompaction(ctx context.Context, sessionID int64, working []llm.Message, pr *compaction.PreResult, overhead int, trigger string, cb Callbacks) error {

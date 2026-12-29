@@ -9,8 +9,19 @@ import (
 
 func TestBuiltins(t *testing.T) {
 	all := All()
-	if len(all) != 3 || Get("audit").Prompt == "" || !Get("audit").Once || !Get("audit").ToolCall || Get("judge").Prompt == "" || !Get("judge").Once || Get("judge").ToolCall {
+	if len(all) != 5 || Get("audit").Prompt == "" || !Get("audit").Once || !Get("audit").ToolCall || Get("judge").Prompt == "" || !Get("judge").Once || Get("judge").ToolCall {
 		t.Fatalf("内置请求模式异常: %+v", all)
+	}
+	ctrl, ok := Lookup("controller")
+	if !ok || ctrl.Once || ctrl.ToolCall || !ctrl.DisableSubagents || ctrl.Prompt == "" {
+		t.Fatalf("controller 配置异常: ok=%v %+v", ok, ctrl)
+	}
+	sa, ok := Lookup("single_agent")
+	if !ok || sa.Once || !sa.ToolCall || !sa.DisableSubagents || sa.Prompt == "" || strings.Contains(sa.Prompt, "agent(op=spawn)") {
+		t.Fatalf("single_agent 配置异常: ok=%v %+v", ok, sa)
+	}
+	if _, ok := Lookup("unknown"); ok {
+		t.Fatal("Lookup 不应将未知配置回退为存在")
 	}
 	delete(all, DefaultName)
 	if Get("") != Get(DefaultName) || Get("unknown") != Get(DefaultName) {

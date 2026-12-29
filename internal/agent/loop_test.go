@@ -24,6 +24,7 @@ import (
 
 	"github.com/hadagaga/FinalHalo/internal/budget"
 	"github.com/hadagaga/FinalHalo/internal/compaction"
+	"github.com/hadagaga/FinalHalo/internal/infra"
 	"github.com/hadagaga/FinalHalo/internal/llm"
 	"github.com/hadagaga/FinalHalo/internal/prompt"
 	"github.com/hadagaga/FinalHalo/internal/store"
@@ -1185,5 +1186,49 @@ func TestPersonalPromptSnapshot(t *testing.T) {
 	o, err := db.PromptOverrides()
 	if err != nil || len(o) != 2 || o.Text("default") != prompt.Get("").Prompt || o.Text("notice") != prompt.Notice {
 		t.Fatal("restore default", err)
+	}
+}
+
+func TestToolPersistFailureSettlesToolInflight(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "persist_fail.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession("persist-fail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite3", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER fail_tool_insert BEFORE INSERT ON tool_executions BEGIN SELECT RAISE(ABORT, 'disk full'); END;`); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := infra.NewEngine(db)
+	h, err := eng.BeginRun(sess.ID, "", infra.PauseNone, 10000, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Finish("completed", "", "", store.RunUsage{}, 0)
+
+	pool, err := budget.NewPool(budget.Limits{Tokens: 10000, Duration: 30 * time.Second, ParentTokenReserve: 1000, MaxLeaseSeconds: 30, MaxExecs: 2}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	a := New(nil, db, nil)
+	ctx := infra.BeginIteration(budget.WithExec(h.WithContext(t.Context()), pool.Parent()), sess.ID, 1)
+	msgs := a.execCalls(ctx, sess.ID, []llm.ToolCall{{ID: "c1", Type: "function", Function: llm.Function{Name: tools.Bash, Arguments: `{"command":"echo nope"}`}}}, Callbacks{})
+	if len(msgs) != 1 || !strings.Contains(msgs[0].Content, "PERSIST_ERROR") {
+		t.Fatalf("expected PERSIST_ERROR result, got %+v", msgs)
+	}
+	if snap := pool.Snapshot(); snap.ToolInflight != 0 {
+		t.Fatalf("tool inflight leaked after persist failure: %+v", snap)
 	}
 }

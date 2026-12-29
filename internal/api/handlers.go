@@ -44,6 +44,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /v1/sessions/{id}/tool-executions", s.handleSessionToolExecutions)
 	m.HandleFunc("GET /v1/sessions/{id}/config", s.handleSessionConfig)
 	m.HandleFunc("GET /v1/runs/{id}", s.handleRunByID)
+	m.HandleFunc("GET /v1/ops/{op_id}", s.handleGetOp)
 	m.HandleFunc("GET /v1/requests/{id}", s.handleRequestByID)
 	m.HandleFunc("GET /v1/requests/{id}/context", s.handleRequestContext)
 }
@@ -111,20 +112,31 @@ func (s *Server) sessionState(sessionID int64) (state string, paused, canceled, 
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	deg := s.eng.Degraded()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true,
 		"recovered": map[string]int64{
 			"runs": s.recoveredRuns, "tools": s.recoveredTools, "requests": s.recoveredRequests,
 		},
+		"degraded":            deg.Degraded,
+		"persist_error_count": deg.PersistErrorCount,
+		"last_persist_error":  deg.LastPersistError,
+		"persist_errors":      deg.Errors,
 	})
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Title   string `json:"title"`
-		Workdir string `json:"workdir"`
+		Title      string `json:"title"`
+		Workdir    string `json:"workdir"`
+		ClientOpID string `json:"client_op_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
+		s.handleError(w, err)
+		return
+	}
+	opID, err := resolveClientOpID(r, req.ClientOpID)
+	if err != nil {
 		s.handleError(w, err)
 		return
 	}
@@ -133,16 +145,26 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		s.handleError(w, err)
 		return
 	}
-	sess, err := s.db.CreateSessionEx(req.Title, wd, 0, 0)
+	sess, replayed, err := s.db.CreateSessionOp(req.Title, wd, 0, 0, opID)
 	if err != nil {
 		s.handleError(w, err)
+		return
+	}
+	if replayed {
+		if meta, merr := s.db.GetSessionMeta(sess.ID); merr == nil {
+			wd = meta.Workdir
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session_id": sess.ID, "title": sess.Title, "workdir": wd,
+			"client_op_id": opID, "replayed": true,
+		})
 		return
 	}
 	if wd != "" {
 		tools.SetSessionWorkdir(sess.ID, wd)
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"session_id": sess.ID, "title": sess.Title, "workdir": wd,
+		"session_id": sess.ID, "title": sess.Title, "workdir": wd, "client_op_id": opID,
 	})
 }
 
@@ -185,10 +207,11 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"session_id": meta.ID, "id": meta.ID, "title": meta.Title, "workdir": meta.Workdir,
 		"parent_session_id": meta.ParentSessionID, "split_from_message_id": meta.SplitFromMessageID,
+		"client_op_id": meta.ClientOpID,
 		"created_at": meta.CreatedAt, "state": state, "active": active, "paused": paused, "canceled": canceled,
 	}
 	if latest != nil {
-		resp["latest_run"] = runMap(latest)
+		resp["latest_run"] = s.runMap(latest)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -198,21 +221,28 @@ type startRunRequest struct {
 	Text          string `json:"text"`
 	Prompt        string `json:"prompt"`
 	Workdir       string `json:"workdir"`
-	BudgetTokens  int64  `json:"budget_tokens"`
-	BudgetSeconds int    `json:"budget_seconds"`
+	BudgetTokens  *int64 `json:"budget_tokens"`
+	BudgetSeconds *int   `json:"budget_seconds"`
 	PausePolicy   string `json:"pause_policy"`
+	ClientOpID    string `json:"client_op_id"`
 	Wait          bool   `json:"wait"`
 }
 
-func (req startRunRequest) options() runOptions {
+func (req startRunRequest) options(opID string) runOptions {
 	return runOptions{
 		Text: req.Text, Prompt: req.Prompt, Workdir: req.Workdir,
 		BudgetTokens: req.BudgetTokens, BudgetSeconds: req.BudgetSeconds,
-		PausePolicy: req.PausePolicy, Wait: req.Wait,
+		PausePolicy: req.PausePolicy, ClientOpID: opID, Wait: req.Wait,
 	}
 }
 
-func (s *Server) writeStartedRun(w http.ResponseWriter, r *http.Request, h *infra.RunHandle, opts runOptions) {
+func (s *Server) writeStartedRun(w http.ResponseWriter, r *http.Request, h *infra.RunHandle, replayed *store.RunRecord, opts runOptions) {
+	if replayed != nil {
+		rr := newRunResponse(replayed)
+		rr.Replayed = true
+		writeJSON(w, http.StatusOK, rr)
+		return
+	}
 	ok, resp := s.waitRun(r, h, opts)
 	if ok {
 		writeJSON(w, http.StatusOK, resp)
@@ -235,12 +265,18 @@ func (s *Server) handleSessionRun(w http.ResponseWriter, r *http.Request) {
 		s.handleError(w, err)
 		return
 	}
-	h, err := s.startRun(id, req.options())
+	opID, err := resolveClientOpID(r, req.ClientOpID)
 	if err != nil {
 		s.handleError(w, err)
 		return
 	}
-	s.writeStartedRun(w, r, h, req.options())
+	opts := req.options(opID)
+	h, replayed, err := s.startRun(id, opts)
+	if err != nil {
+		s.handleError(w, err)
+		return
+	}
+	s.writeStartedRun(w, r, h, replayed, opts)
 }
 
 func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
@@ -249,10 +285,24 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		s.handleError(w, err)
 		return
 	}
-	opts := req.options()
+	opID, err := resolveClientOpID(r, req.ClientOpID)
+	if err != nil {
+		s.handleError(w, err)
+		return
+	}
+	opts := req.options(opID)
 	sid := req.SessionID
 	if sid <= 0 {
-		if _, _, _, _, _, err := s.validateRunOptions(opts); err != nil {
+		if opID != "" {
+			if existing, rerr := s.db.RunByClientOpID(opID); rerr == nil {
+				s.writeStartedRun(w, r, nil, existing, opts)
+				return
+			} else if !errors.Is(rerr, sql.ErrNoRows) {
+				s.handleError(w, rerr)
+				return
+			}
+		}
+		if _, _, _, _, _, _, err := s.validateRunOptions(opts); err != nil {
 			s.handleError(w, err)
 			return
 		}
@@ -261,7 +311,11 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 			s.handleError(w, err)
 			return
 		}
-		sess, err := s.db.CreateSessionEx("", wd, 0, 0)
+		sessOpID := ""
+		if opID != "" {
+			sessOpID = opID + ":session"
+		}
+		sess, _, err := s.db.CreateSessionOp("", wd, 0, 0, sessOpID)
 		if err != nil {
 			s.handleError(w, err)
 			return
@@ -277,12 +331,12 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	h, err := s.startRun(sid, opts)
+	h, replayed, err := s.startRun(sid, opts)
 	if err != nil {
 		s.handleError(w, err)
 		return
 	}
-	s.writeStartedRun(w, r, h, opts)
+	s.writeStartedRun(w, r, h, replayed, opts)
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -295,19 +349,35 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"session_id": id, "state": state, "status": state,
 		"active": active, "paused": paused, "canceled": canceled,
 	}
+	var deg infra.DegradedStatus
 	if active {
 		if h := s.eng.ActiveRun(id); h != nil {
 			resp["run_id"] = h.RunID
+			resp["subagents_spawned"] = h.SubagentsSpawned()
+			deg = h.Degraded()
+			if pid, point, iter := h.PauseInfo(); pid != "" {
+				resp["pause_id"] = pid
+				resp["pause_point"] = point
+				resp["pause_iter"] = iter
+			}
 		}
 	}
 	if latest != nil {
-		resp["latest_run"] = runMap(latest)
+		resp["latest_run"] = s.runMap(latest)
 		resp["run_id"] = latest.ID
 		resp["status"] = latest.Status
 		resp["state"] = latest.Status
-		if active {
-			resp["state"] = state
-		}
+		resp["subagents_spawned"] = latest.SubagentsSpawned
+		deg = s.eng.RunDegraded(latest.ID)
+	}
+	if pending, unknown, err := s.db.RequestStatusCounts(id, 0); err == nil {
+		resp["pending_requests"] = pending
+		resp["unknown_status_requests"] = unknown
+	}
+	resp["degraded"] = deg.Degraded
+	resp["persist_error_count"] = deg.PersistErrorCount
+	if deg.LastPersistError != "" {
+		resp["last_persist_error"] = deg.LastPersistError
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -344,6 +414,11 @@ func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp["state"], resp["paused"] = st, paused
+		if pid, point, iter := h.PauseInfo(); pid != "" {
+			resp["pause_id"] = pid
+			resp["pause_point"] = point
+			resp["pause_iter"] = iter
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -353,21 +428,60 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	h := s.activeHandle(w, id)
-	if h == nil {
-		return
+	var req struct {
+		RunID      int64  `json:"run_id"`
+		PauseID    string `json:"pause_id"`
+		Correction string `json:"correction"`
 	}
-	if err := h.Resume(); err != nil {
+	if err := decodeJSON(r, &req); err != nil {
 		s.handleError(w, err)
 		return
 	}
-	st, paused, _ := h.Status()
-	writeJSON(w, http.StatusOK, map[string]any{"run_id": h.RunID, "resumed": true, "state": st, "paused": paused})
+	h := s.eng.ActiveRun(id)
+	if h == nil {
+		if req.RunID > 0 && req.PauseID != "" {
+			if prev, found := s.eng.LookupResolvedPause(req.RunID, req.PauseID); found {
+				rec, _ := s.db.GetRun(req.RunID)
+				st := prev.State
+				if rec != nil {
+					st = rec.Status
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"run_id": req.RunID, "pause_id": req.PauseID, "resumed": false,
+					"replayed": true, "correction_accepted": prev.CorrectionAccepted,
+					"state": st, "paused": false,
+				})
+				return
+			}
+		}
+		writeErr(w, http.StatusConflict, "no active run for session")
+		return
+	}
+	res, err := h.ResumeWithTarget(infra.PauseTarget{
+		RunID: req.RunID, PauseID: strings.TrimSpace(req.PauseID), Correction: req.Correction,
+	})
+	if err != nil {
+		s.handleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"run_id": res.RunID, "pause_id": res.PauseID, "resumed": !res.Replayed,
+		"replayed": res.Replayed, "correction_accepted": res.CorrectionAccepted,
+		"state": res.State, "paused": res.Paused,
+	})
 }
 
 func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.sessionID(w, r)
 	if !ok {
+		return
+	}
+	var req struct {
+		RunID   int64  `json:"run_id"`
+		PauseID string `json:"pause_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		s.handleError(w, err)
 		return
 	}
 	h := s.eng.ActiveRun(id)
@@ -377,13 +491,39 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, "no active run for session")
 			return
 		}
+		if req.RunID > 0 && req.RunID != latest.ID {
+			writeErr(w, http.StatusConflict, fmt.Sprintf("run_id=%d 不匹配最近运行 #%d", req.RunID, latest.ID))
+			return
+		}
+		if req.PauseID != "" {
+			if prev, found := s.eng.LookupResolvedPause(latest.ID, strings.TrimSpace(req.PauseID)); found {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"run_id": latest.ID, "pause_id": prev.PauseID, "status": latest.Status,
+					"canceled": false, "replayed": true, "stopped": true, "run": s.runMap(latest),
+				})
+				return
+			}
+			writeErr(w, http.StatusConflict, fmt.Sprintf("pause_id=%q 不匹配活跃暂停点", req.PauseID))
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"run_id": latest.ID, "status": latest.Status, "canceled": false, "stopped": true, "run": runMap(latest),
+			"run_id": latest.ID, "status": latest.Status, "canceled": false, "stopped": true, "run": s.runMap(latest),
 		})
 		return
 	}
 	runID := h.RunID
-	h.Cancel()
+	res, err := h.CancelWithTarget(infra.PauseTarget{RunID: req.RunID, PauseID: strings.TrimSpace(req.PauseID)})
+	if err != nil {
+		s.handleError(w, err)
+		return
+	}
+	if res.Replayed {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"run_id": runID, "pause_id": res.PauseID, "status": res.State,
+			"canceled": false, "replayed": true, "stopped": !res.Paused && res.State != "running" && res.State != "canceling",
+		})
+		return
+	}
 	if queryBool(r, "wait", true) {
 		select {
 		case <-h.Done():
@@ -397,11 +537,12 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 		}
 		stopped := rec.Status != "running" && rec.Status != "waiting" && rec.Status != "paused"
 		writeJSON(w, http.StatusOK, map[string]any{
-			"run_id": runID, "status": rec.Status, "canceled": true, "stopped": stopped, "run": runMap(rec),
+			"run_id": runID, "pause_id": res.PauseID, "status": rec.Status,
+			"canceled": true, "stopped": stopped, "run": s.runMap(rec),
 		})
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"run_id": runID, "canceled": true, "accepted": true})
+	writeJSON(w, http.StatusAccepted, map[string]any{"run_id": runID, "pause_id": res.PauseID, "canceled": true, "accepted": true})
 }
 
 type apiMessage struct {
@@ -561,11 +702,16 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state, paused, canceled, active, _ := s.sessionState(id)
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"session_id": st.SessionID, "state": state, "active": active, "paused": paused, "canceled": canceled,
 		"runs": st.Runs, "usage": st.Usage, "duration_ms": st.DurationMS,
 		"messages": st.Messages, "tool_executions": st.ToolExecutions, "compactions": st.Compactions,
-	})
+	}
+	if pending, unknown, err := s.db.RequestStatusCounts(id, 0); err == nil {
+		resp["pending_requests"] = pending
+		resp["unknown_status_requests"] = unknown
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleSessionRuns(w http.ResponseWriter, r *http.Request) {
@@ -580,7 +726,7 @@ func (s *Server) handleSessionRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(runs))
 	for i := range runs {
-		out = append(out, runMap(&runs[i]))
+		out = append(out, s.runMap(&runs[i]))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"session_id": id, "runs": out})
 }
@@ -600,7 +746,55 @@ func (s *Server) handleRunByID(w http.ResponseWriter, r *http.Request) {
 		s.handleError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, runMap(rec))
+	writeJSON(w, http.StatusOK, s.runMap(rec))
+}
+
+func (s *Server) handleGetOp(w http.ResponseWriter, r *http.Request) {
+	opID := strings.TrimSpace(r.PathValue("op_id"))
+	if opID == "" {
+		writeErr(w, http.StatusBadRequest, "无效的 op_id")
+		return
+	}
+	resp := map[string]any{"client_op_id": opID}
+	hasSession, hasRun := false, false
+	if sess, err := s.db.SessionByClientOpID(opID); err == nil {
+		resp["session"] = sess
+		hasSession = true
+	} else if errors.Is(err, sql.ErrNoRows) {
+		if sess2, err2 := s.db.SessionByClientOpID(opID + ":session"); err2 == nil {
+			resp["session"] = sess2
+			hasSession = true
+		} else if !errors.Is(err2, sql.ErrNoRows) {
+			s.handleError(w, err2)
+			return
+		}
+	} else {
+		s.handleError(w, err)
+		return
+	}
+	if rec, err := s.db.RunByClientOpID(opID); err == nil {
+		resp["run"] = s.runMap(rec)
+		hasRun = true
+	} else if errors.Is(err, sql.ErrNoRows) {
+		if rec2, err2 := s.db.RunByClientOpID(opID + ":run"); err2 == nil {
+			resp["run"] = s.runMap(rec2)
+			hasRun = true
+		} else if !errors.Is(err2, sql.ErrNoRows) {
+			s.handleError(w, err2)
+			return
+		}
+	} else {
+		s.handleError(w, err)
+		return
+	}
+	if !hasSession && !hasRun {
+		writeErr(w, http.StatusNotFound, "operation not found")
+		return
+	}
+	if hasSession && !hasRun {
+		resp["run_missing"] = true
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func requestMap(r *store.RequestRecord) map[string]any {
@@ -731,12 +925,18 @@ func (s *Server) handleSplit(w http.ResponseWriter, r *http.Request) {
 		Workdir       string `json:"workdir"`
 		Text          string `json:"text"`
 		Prompt        string `json:"prompt"`
-		BudgetTokens  int64  `json:"budget_tokens"`
-		BudgetSeconds int    `json:"budget_seconds"`
+		BudgetTokens  *int64 `json:"budget_tokens"`
+		BudgetSeconds *int   `json:"budget_seconds"`
 		PausePolicy   string `json:"pause_policy"`
+		ClientOpID    string `json:"client_op_id"`
 		Wait          bool   `json:"wait"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
+		s.handleError(w, err)
+		return
+	}
+	opID, err := resolveClientOpID(r, req.ClientOpID)
+	if err != nil {
 		s.handleError(w, err)
 		return
 	}
@@ -752,17 +952,21 @@ func (s *Server) handleSplit(w http.ResponseWriter, r *http.Request) {
 	var splitOpts runOptions
 	hasRun := strings.TrimSpace(req.Text) != ""
 	if hasRun {
+		runOpID := ""
+		if opID != "" {
+			runOpID = opID + ":run"
+		}
 		splitOpts = runOptions{
 			Text: req.Text, Prompt: req.Prompt, Workdir: wd,
 			BudgetTokens: req.BudgetTokens, BudgetSeconds: req.BudgetSeconds,
-			PausePolicy: req.PausePolicy, Wait: req.Wait,
+			PausePolicy: req.PausePolicy, ClientOpID: runOpID, Wait: req.Wait,
 		}
-		if _, _, _, _, _, err := s.validateRunOptions(splitOpts); err != nil {
+		if _, _, _, _, _, _, err := s.validateRunOptions(splitOpts); err != nil {
 			s.handleError(w, err)
 			return
 		}
 	}
-	newSess, copied, err := s.db.SplitSession(r.Context(), id, req.MessageID, wd)
+	newSess, copied, replayed, err := s.db.SplitSessionOp(r.Context(), id, req.MessageID, wd, opID)
 	if err != nil {
 		s.handleError(w, err)
 		return
@@ -771,18 +975,41 @@ func (s *Server) handleSplit(w http.ResponseWriter, r *http.Request) {
 	if len(copied) > 0 {
 		lastID = copied[len(copied)-1].ID
 	}
-	evData, _ := json.Marshal(map[string]any{
-		"source_session_id": id, "split_from_message_id": req.MessageID,
-		"new_session_id": newSess.ID, "inherited_messages": len(copied),
-	})
-	_, _ = s.db.InsertEvent(newSess.ID, 0, "session.split", string(evData))
+	if replayed {
+		if meta, merr := s.db.GetSessionMeta(newSess.ID); merr == nil {
+			wd = meta.Workdir
+		}
+	} else {
+		evData, _ := json.Marshal(map[string]any{
+			"source_session_id": id, "split_from_message_id": req.MessageID,
+			"new_session_id": newSess.ID, "inherited_messages": len(copied),
+			"client_op_id": opID,
+		})
+		if _, eerr := s.db.InsertEvent(newSess.ID, 0, "session.split", string(evData)); eerr != nil {
+			// 事件写入失败不影响已提交分裂，但记入全局退化状态便于排查。
+			s.eng.RecordPersistError("event_session.split", eerr)
+		}
+	}
 	resp := map[string]any{
 		"session_id": newSess.ID, "parent_session_id": id,
 		"split_from_message_id": req.MessageID, "inherited_messages": len(copied),
 		"last_message_id": lastID, "workdir": wd, "title": newSess.Title,
+		"client_op_id": opID, "replayed": replayed,
 	}
 	if hasRun {
-		h, err := s.startRun(newSess.ID, splitOpts)
+		if replayed {
+			if existingRun, rerr := s.db.RunByClientOpID(splitOpts.ClientOpID); rerr == nil {
+				rr := newRunResponse(existingRun)
+				rr.Replayed = true
+				resp["run_id"] = rr.RunID
+				resp["run"] = rr
+			} else {
+				resp["run_missing"] = true
+			}
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		h, existingRun, err := s.startRun(newSess.ID, splitOpts)
 		if err != nil {
 			code := http.StatusConflict
 			if errors.Is(err, errBadRequest) {
@@ -790,6 +1017,14 @@ func (s *Server) handleSplit(w http.ResponseWriter, r *http.Request) {
 			}
 			resp["run_error"] = err.Error()
 			writeJSON(w, code, resp)
+			return
+		}
+		if existingRun != nil {
+			rr := newRunResponse(existingRun)
+			rr.Replayed = true
+			resp["run_id"] = rr.RunID
+			resp["run"] = rr
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
 		ok, rr := s.waitRun(r, h, splitOpts)
@@ -804,16 +1039,37 @@ func (s *Server) handleSplit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, resp)
 		return
 	}
+	if replayed {
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 	writeJSON(w, http.StatusCreated, resp)
 }
 
-func runMap(r *store.RunRecord) map[string]any {
+func (s *Server) runMap(r *store.RunRecord) map[string]any {
+	spawned := r.SubagentsSpawned
+	if h := s.eng.ActiveRun(r.SessionID); h != nil && h.RunID == r.ID {
+		spawned = h.SubagentsSpawned()
+	}
+	deg := s.eng.RunDegraded(r.ID)
 	m := map[string]any{
 		"id": r.ID, "session_id": r.SessionID, "prompt_name": r.PromptName,
 		"status": r.Status, "answer": r.Answer, "started_at": r.StartedAt,
 		"ended_at": r.EndedAt, "duration_ms": r.DurationMS, "pid": r.PID,
 		"budget_tokens": r.BudgetTokens, "budget_seconds": r.BudgetSeconds,
 		"usage": r.Usage, "pause_policy": r.PausePolicy,
+		"client_op_id": r.ClientOpID, "subagents_spawned": spawned, "token_overshoot": r.TokenOvershoot,
+		"degraded": deg.Degraded, "persist_error_count": deg.PersistErrorCount,
+	}
+	if deg.LastPersistError != "" {
+		m["last_persist_error"] = deg.LastPersistError
+	}
+	if len(deg.Errors) > 0 {
+		m["persist_errors"] = deg.Errors
+	}
+	if pending, unknown, err := s.db.RequestStatusCounts(r.SessionID, r.ID); err == nil {
+		m["pending_requests"] = pending
+		m["unknown_status_requests"] = unknown
 	}
 	if r.Error != "" {
 		m["error"] = r.Error

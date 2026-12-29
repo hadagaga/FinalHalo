@@ -202,7 +202,10 @@ func (r *result) execute(ctx context.Context, a *agent.Agent, db *store.Store, i
 	h.MarkRunning()
 	start := time.Now()
 	var runErr error
-	r.Answer, runErr = a.RunWithExploration(agentCtx, r.Session, text, "", x, agent.Callbacks{OnSettled: func(s budget.PoolSnapshot) { *snap = s }})
+	r.Answer, runErr = a.RunWithExploration(agentCtx, r.Session, text, "", x, agent.Callbacks{OnSettled: func(s budget.PoolSnapshot) {
+		*snap = s
+		h.SetTokenOvershoot(s.TokenOvershoot)
+	}})
 	_, status := taskStatus(ctx, runErr, snap.Deadline)
 	var errStr string
 	if runErr != nil {

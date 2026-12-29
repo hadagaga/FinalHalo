@@ -171,4 +171,17 @@ func TestCredentialRedaction(t *testing.T) {
 	if Redact("pk-short api_key_count=3") != "pk-short api_key_count=3" {
 		t.Fatal("unrelated text masked")
 	}
+	// JSON 转义引号内嵌 \" 与尾反斜杠 \\ 不应提前截断泄漏，且不吞掉后续字段。
+	for _, tc := range []struct {
+		in, leak, keep string
+	}{
+		{`{"cmd":"export FINALHALO_API_KEY=\"a\\\"secret-tail\""}`, "secret-tail", "REDACTED"},
+		{`{"cmd":"export FINALHALO_API_KEY=\"a\\\\\" keep-ok"}`, `a\\\\`, "keep-ok"},
+		{`{"cmd":"export FINALHALO_API_KEY=\"first\" other=\"keep-ok\""}`, "first", `other=\"keep-ok\"`},
+	} {
+		got := Redact(tc.in)
+		if strings.Contains(got, tc.leak) || !strings.Contains(got, tc.keep) {
+			t.Errorf("in=%s got=%s (want no %q, keep %q)", tc.in, got, tc.leak, tc.keep)
+		}
+	}
 }

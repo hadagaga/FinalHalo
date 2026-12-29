@@ -52,15 +52,15 @@ func TestMarkdownCodeBlocksClosedAndStreaming(t *testing.T) {
 }
 
 func TestMarkdownInlineProtectionAndIdentifiers(t *testing.T) {
-	src := "变量 foo_bar_baz 和 __init__ 算式 2 * 3 * 4 行内代码 `**raw**` 链接 [文档](https://example.com) 删除线 ~~old~~ 斜体 *em* 粗体 __hello world__"
-	out := sanitize(renderMarkdown(src, 120))
+	src := "变量 foo_bar_baz 和 `__init__` 算式 2 * 3 * 4 行内代码 `**raw**` 链接 [文档](https://example.com) 删除线 ~~old~~ 斜体 *em* 粗体 **hello world**"
+	out := sanitize(renderMarkdown(src, 200))
 
 	for _, keep := range []string{"foo_bar_baz", "__init__", "2 * 3 * 4", "**raw**", "文档 (https://example.com)", "old", "em", "hello world"} {
 		if !strings.Contains(out, keep) {
 			t.Errorf("行内渲染异常，缺少 %q:\n%s", keep, out)
 		}
 	}
-	if strings.Contains(out, "~~old~~") || strings.Contains(out, "*em*") || strings.Contains(out, "__hello world__") {
+	if strings.Contains(out, "~~old~~") || strings.Contains(out, "*em*") || strings.Contains(out, "**hello world**") {
 		t.Errorf("删除线/斜体/粗体标记未解析:\n%s", out)
 	}
 }

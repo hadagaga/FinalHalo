@@ -40,4 +40,15 @@ func TestSkillSearchRouterReply(t *testing.T) {
 			t.Fatalf("reply=%s code=%d out=%s diag=%s", reply, code, &out, &diag)
 		}
 	}
+	for _, top := range []string{"0", "-1"} {
+		var out, diag bytes.Buffer
+		if code := runSkillSearch(t.Context(), []string{"--catalog", cat, "--top", top, "--json", "formatting"}, &out, &diag); code != 2 || out.Len() != 0 {
+			t.Fatalf("top=%s code=%d out=%s diag=%s", top, code, &out, &diag)
+		}
+	}
+	t.Setenv("FINALHALO_API_KEY", "")
+	var out, diag bytes.Buffer
+	if code := runSkillSearch(t.Context(), []string{"--catalog", cat, "--json", "formatting"}, &out, &diag); code != 1 || strings.Contains(diag.String(), "<nil>") {
+		t.Fatalf("missing key code=%d out=%s diag=%s", code, &out, &diag)
+	}
 }

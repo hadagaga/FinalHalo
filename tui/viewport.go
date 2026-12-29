@@ -1,12 +1,12 @@
-// viewport — 零全量扫描 O(1) 滚动视口，替代 bubbles/v2/viewport 的 SoftWrap 运行期全量测宽。
-// 核心思路：仅在条目写入或终端宽度变化时做一次按宽度预折行（ansi.Hardwrap），
-// 运行期滚轮/按键滚动、YOffset 查询、AtBottom 判定及 View() 仅做 O(height) 切片拼接。
+// viewport — 基于 bubbles/viewport 的薄封装：滚动、分页、窗口尺寸由外部组件托管，
+// 这里只补充预折行内容、鼠标选区高亮与搜索行号。
 package tui
 
 import (
 	"slices"
 	"strings"
 
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -33,121 +33,68 @@ func (s textSelection) isEmpty() bool {
 }
 
 type scrollView struct {
-	width           int
-	height          int
-	yOffset         int
-	mouseWheelDelta int
-	lines           []string // 已按 width 预折行的物理显示行
-	rawLines        []string // 未软折行的逻辑行（供 GetContent 保持测试与剪贴兼容）
-	sel             textSelection
+	vp       viewport.Model
+	lines    []string // 已按 width 预折行的物理显示行
+	rawLines []string // 未软折行的逻辑行（供测试与剪贴兼容）
+	sel      textSelection
 }
 
 func newScrollView(width, height int) scrollView {
-	return scrollView{
-		width:           max(1, width),
-		height:          max(1, height),
-		mouseWheelDelta: 3,
-	}
+	vp := viewport.New(
+		viewport.WithWidth(max(1, width)),
+		viewport.WithHeight(max(1, height)),
+	)
+	vp.SoftWrap = false
+	vp.MouseWheelEnabled = true
+	vp.MouseWheelDelta = 3
+	return scrollView{vp: vp}
 }
 
-func (sv scrollView) Width() int  { return sv.width }
-func (sv scrollView) Height() int { return sv.height }
+func (sv scrollView) Width() int  { return sv.vp.Width() }
+func (sv scrollView) Height() int { return sv.vp.Height() }
 
 func (sv *scrollView) SetWidth(w int) {
-	if w < 1 {
-		w = 1
-	}
-	sv.width = w
+	sv.vp.SetWidth(max(1, w))
 }
 
 func (sv *scrollView) SetHeight(h int) {
-	if h < 1 {
-		h = 1
-	}
-	sv.height = h
-	if maxY := sv.maxYOffset(); sv.yOffset > maxY {
-		sv.yOffset = maxY
-	}
+	sv.vp.SetHeight(max(1, h))
+	sv.vp.SetYOffset(sv.vp.YOffset())
 }
 
-func (sv scrollView) YOffset() int { return sv.yOffset }
+func (sv scrollView) YOffset() int { return sv.vp.YOffset() }
 
 func (sv scrollView) maxYOffset() int {
-	return max(0, len(sv.lines)-sv.height)
+	return max(0, sv.vp.TotalLineCount()-sv.vp.Height())
 }
 
-func (sv *scrollView) SetYOffset(n int) {
-	maxY := sv.maxYOffset()
-	if n < 0 {
-		n = 0
-	} else if n > maxY {
-		n = maxY
-	}
-	sv.yOffset = n
-}
+func (sv *scrollView) SetYOffset(n int) { sv.vp.SetYOffset(n) }
 
-func (sv scrollView) AtTop() bool    { return sv.yOffset <= 0 }
-func (sv scrollView) AtBottom() bool { return sv.yOffset >= sv.maxYOffset() }
+func (sv scrollView) AtTop() bool            { return sv.vp.AtTop() }
+func (sv scrollView) AtBottom() bool         { return sv.vp.AtBottom() }
+func (sv scrollView) ScrollPercent() float64 { return sv.vp.ScrollPercent() }
 
-func (sv scrollView) ScrollPercent() float64 {
-	maxY := sv.maxYOffset()
-	if maxY == 0 {
-		return 1.0
-	}
-	v := float64(sv.yOffset) / float64(maxY)
-	if v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	return v
-}
-
-func (sv *scrollView) ScrollUp(n int) {
-	if n <= 0 || sv.AtTop() {
-		return
-	}
-	sv.SetYOffset(sv.yOffset - n)
-}
-
-func (sv *scrollView) ScrollDown(n int) {
-	if n <= 0 || sv.AtBottom() {
-		return
-	}
-	sv.SetYOffset(sv.yOffset + n)
-}
-
-func (sv *scrollView) PageUp()       { sv.ScrollUp(sv.height) }
-func (sv *scrollView) PageDown()     { sv.ScrollDown(sv.height) }
-func (sv *scrollView) HalfPageUp()   { sv.ScrollUp(max(1, sv.height/2)) }
-func (sv *scrollView) HalfPageDown() { sv.ScrollDown(max(1, sv.height/2)) }
-func (sv *scrollView) GotoTop()      { sv.SetYOffset(0) }
-func (sv *scrollView) GotoBottom()   { sv.SetYOffset(sv.maxYOffset()) }
+func (sv *scrollView) ScrollUp(n int)   { sv.vp.ScrollUp(n) }
+func (sv *scrollView) ScrollDown(n int) { sv.vp.ScrollDown(n) }
+func (sv *scrollView) PageUp()          { sv.vp.PageUp() }
+func (sv *scrollView) PageDown()        { sv.vp.PageDown() }
+func (sv *scrollView) HalfPageUp()      { sv.vp.HalfPageUp() }
+func (sv *scrollView) HalfPageDown()    { sv.vp.HalfPageDown() }
+func (sv *scrollView) GotoTop()         { sv.vp.GotoTop() }
+func (sv *scrollView) GotoBottom()      { sv.vp.GotoBottom() }
 
 func (sv *scrollView) HandleWheel(msg tea.MouseWheelMsg) {
-	delta := sv.mouseWheelDelta
-	if delta <= 0 {
-		delta = 3
-	}
-	switch msg.Button {
-	case tea.MouseWheelUp:
-		sv.ScrollUp(delta)
-	case tea.MouseWheelDown:
-		sv.ScrollDown(delta)
-	}
+	sv.vp, _ = sv.vp.Update(msg)
 }
 
 // SetContent 替换全量物理行与逻辑行；若当前偏移未超出新上限则保持原位，不主动跳底。
 func (sv *scrollView) SetContent(physLines, rawLines []string) {
 	sv.lines = slices.Clone(physLines)
 	sv.rawLines = slices.Clone(rawLines)
-	if maxY := sv.maxYOffset(); sv.yOffset > maxY {
-		sv.yOffset = maxY
-	}
+	sv.vp.SetContentLines(physLines)
 }
 
-// ReplaceTail 保留前 keepPhys/keepRaw 静态前缀，仅替换增量尾部（流式输出 O(1) 热路径）。
+// ReplaceTail 保留前 keepPhys/keepRaw 静态前缀，仅替换增量尾部（流式输出热路径）。
 func (sv *scrollView) ReplaceTail(keepPhys, keepRaw int, tailPhys, tailRaw []string) {
 	keepPhys = min(max(0, keepPhys), len(sv.lines))
 	keepRaw = min(max(0, keepRaw), len(sv.rawLines))
@@ -161,23 +108,20 @@ func (sv *scrollView) ReplaceTail(keepPhys, keepRaw int, tailPhys, tailRaw []str
 	copy(nextRaw, sv.rawLines[:keepRaw])
 	copy(nextRaw[keepRaw:], tailRaw)
 	sv.rawLines = nextRaw
-
-	if maxY := sv.maxYOffset(); sv.yOffset > maxY {
-		sv.yOffset = maxY
-	}
+	sv.vp.SetContentLines(nextPhys)
 }
 
-// View O(height) 截取当前可见行，严格返回恰好 height 行（不足补空行），无二次折行开销。
+// View O(height) 截取当前可见行，严格返回恰好 height 行（不足补空行）。
 func (sv scrollView) View() string {
-	if sv.width <= 0 || sv.height <= 0 {
+	if sv.vp.Width() <= 0 || sv.vp.Height() <= 0 {
 		return ""
 	}
-	start := min(max(0, sv.yOffset), sv.maxYOffset())
-	end := min(len(sv.lines), start+sv.height)
+	start := min(max(0, sv.vp.YOffset()), sv.maxYOffset())
+	end := min(len(sv.lines), start+sv.vp.Height())
 	visible := sv.lines[start:end]
 
 	var b strings.Builder
-	for i := 0; i < sv.height; i++ {
+	for i := 0; i < sv.vp.Height(); i++ {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
@@ -197,15 +141,11 @@ func (sv *scrollView) StartSelection(viewRow, viewCol int) {
 	if len(sv.lines) == 0 {
 		return
 	}
-	row := min(max(0, sv.yOffset+viewRow), len(sv.lines)-1)
+	row := min(max(0, sv.vp.YOffset()+viewRow), len(sv.lines)-1)
 	col := max(0, viewCol)
 	sv.sel = textSelection{
-		active:   true,
-		dragging: true,
-		startRow: row,
-		startCol: col,
-		endRow:   row,
-		endCol:   col,
+		active: true, dragging: true,
+		startRow: row, startCol: col, endRow: row, endCol: col,
 	}
 }
 
@@ -214,7 +154,7 @@ func (sv *scrollView) UpdateSelection(viewRow, viewCol int) {
 	if !sv.sel.dragging || len(sv.lines) == 0 {
 		return
 	}
-	sv.sel.endRow = min(max(0, sv.yOffset+viewRow), len(sv.lines)-1)
+	sv.sel.endRow = min(max(0, sv.vp.YOffset()+viewRow), len(sv.lines)-1)
 	sv.sel.endCol = max(0, viewCol)
 }
 
@@ -305,8 +245,7 @@ func (sv scrollView) SearchLines(query string) []int {
 	}
 	var hits []int
 	for i, ln := range sv.lines {
-		plain := strings.ToLower(ansi.Strip(ln))
-		if strings.Contains(plain, q) {
+		if strings.Contains(strings.ToLower(ansi.Strip(ln)), q) {
 			hits = append(hits, i)
 		}
 	}

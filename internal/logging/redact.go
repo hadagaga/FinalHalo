@@ -18,7 +18,7 @@ var credentialAttr = regexp.MustCompile("(?i)^" + credentialName + "$")
 var defaultRedactRules = []redactRule{
 	{re: regexp.MustCompile(`(?:sk-|pk-|ghp_|xoxb-)[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}`), repl: "[REDACTED:api_key]"},
 	{re: regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~+/-]{16,}=*`), repl: "Bearer [REDACTED]"},
-	{requires: "=", re: regexp.MustCompile(`(?i)(` + credentialName + `)\s*=\s*(?:\\".*?\\"|"(?:\\.|[^"\\])*"|'[^']*'|[^\s"'&;]+)`), repl: `$1=[REDACTED]`},
+	{requires: "=", re: regexp.MustCompile(`(?i)(` + credentialName + `)\s*=\s*(?:\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\[^"\\]|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'[^']*'|[^\s"'&;]+)`), repl: `$1=[REDACTED]`},
 	{requires: "\"", re: regexp.MustCompile(`(?i)("` + credentialName + `"\s*:\s*)"(?:\\.|[^"\\])*"`), repl: `$1"[REDACTED]"`},
 }
 

@@ -140,6 +140,16 @@ func TestRunTask(t *testing.T) {
 	t.Setenv("FINALHALO_ROOT_TOKENS", "5")
 	if r := check(3, "budget_exhausted", "budget"); r.Usage.TotalTokens != 12 {
 		t.Fatal(r)
+	} else {
+		db, err := store.Open(filepath.Join(dir, "test.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := db.LatestRun(r.Session)
+		db.Close()
+		if err != nil || rec.TokenOvershoot != 7 {
+			t.Fatalf("expected token_overshoot=7, got rec=%+v err=%v", rec, err)
+		}
 	}
 	t.Setenv("FINALHALO_ROOT_SECONDS", "1")
 	check(4, "timeout", "slow")

@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/hadagaga/FinalHalo/internal/config"
-	"github.com/hadagaga/FinalHalo/internal/llm"
 	"github.com/hadagaga/FinalHalo/internal/skills"
 )
 
@@ -160,17 +159,25 @@ func runSkillSearch(ctx context.Context, args []string, stdout, stderr io.Writer
 		fmt.Fprintln(stderr, "请提供检索词")
 		return 2
 	}
+	if *top <= 0 {
+		fmt.Fprintln(stderr, "skill search: --top 必须为正整数")
+		return 2
+	}
 	cat, err := skills.Load(*skillsDir, *catalogPath)
 	if err != nil || cat == nil {
 		fmt.Fprintln(stderr, "未找到技能目录:", err)
 		return 1
 	}
 	cfg, loadErr := config.Load(*cfgFlag)
-	if loadErr != nil || cfg.LLM.APIKey == "" || cfg.LLM.BaseURL == "" || cfg.LLM.Model == "" {
-		fmt.Fprintf(stderr, "skill search: missing LLM config (%v)\n", loadErr)
+	if loadErr != nil {
+		fmt.Fprintf(stderr, "skill search: load config failed (%v)\n", loadErr)
 		return 1
 	}
-	cli := llm.NewClient(llm.Config{BaseURL: cfg.LLM.BaseURL, APIKey: cfg.LLM.APIKey, Model: cfg.LLM.Model})
+	if cfg.LLM.APIKey == "" || cfg.LLM.BaseURL == "" || cfg.LLM.Model == "" {
+		fmt.Fprintln(stderr, "skill search: missing LLM config (api_key/base_url/model)")
+		return 1
+	}
+	cli := cfg.Client()
 	raw, routeErr := skills.RequestRoute(ctx, cli, cat.Skills, q, *top)
 	if routeErr != nil {
 		fmt.Fprintf(stderr, "skill search: chat failed (%v)\n", routeErr)

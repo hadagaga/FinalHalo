@@ -21,6 +21,7 @@ func (s *Store) migrateInfra() error {
 		{"split_from_message_id", "ALTER TABLE sessions ADD COLUMN split_from_message_id INTEGER NOT NULL DEFAULT 0"},
 		{"workdir", "ALTER TABLE sessions ADD COLUMN workdir TEXT NOT NULL DEFAULT ''"},
 		{"bootstrap_snapshot", "ALTER TABLE sessions ADD COLUMN bootstrap_snapshot TEXT NOT NULL DEFAULT ''"},
+		{"client_op_id", "ALTER TABLE sessions ADD COLUMN client_op_id TEXT NOT NULL DEFAULT ''"},
 	} {
 		var exists bool
 		if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name=?)", col.name).Scan(&exists); err != nil {
@@ -163,6 +164,28 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, id);
 `)
+	if err != nil {
+		return err
+	}
+	for _, col := range []struct{ name, ddl string }{
+		{"client_op_id", "ALTER TABLE runs ADD COLUMN client_op_id TEXT NOT NULL DEFAULT ''"},
+		{"subagents_spawned", "ALTER TABLE runs ADD COLUMN subagents_spawned INTEGER NOT NULL DEFAULT 0"},
+		{"token_overshoot", "ALTER TABLE runs ADD COLUMN token_overshoot INTEGER NOT NULL DEFAULT 0"},
+	} {
+		var exists bool
+		if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name=?)", col.name).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := s.db.Exec(col.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = s.db.Exec(`
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_client_op_id ON sessions(client_op_id) WHERE client_op_id != '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_client_op_id ON runs(client_op_id) WHERE client_op_id != '';
+`)
 	return err
 }
 
@@ -175,30 +198,70 @@ type SessionMeta struct {
 	Workdir            string `json:"workdir"`
 	ParentSessionID    int64  `json:"parent_session_id"`
 	SplitFromMessageID int64  `json:"split_from_message_id"`
+	ClientOpID         string `json:"client_op_id,omitempty"`
 	CreatedAt          string `json:"created_at"`
 }
 
 // CreateSessionEx 创建带工作目录与溯源信息的会话。
 func (s *Store) CreateSessionEx(title, workdir string, parentSessionID, splitFromMessageID int64) (Session, error) {
+	sess, _, err := s.CreateSessionOp(title, workdir, parentSessionID, splitFromMessageID, "")
+	return sess, err
+}
+
+// CreateSessionOp 按可选 client_op_id 幂等创建会话。
+func (s *Store) CreateSessionOp(title, workdir string, parentSessionID, splitFromMessageID int64, clientOpID string) (Session, bool, error) {
+	clientOpID = strings.TrimSpace(clientOpID)
+	if clientOpID != "" {
+		if existing, err := s.SessionByClientOpID(clientOpID); err == nil {
+			return Session{ID: existing.ID, Title: existing.Title}, true, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return Session{}, false, err
+		}
+	}
 	title = normalizeTitle(title)
-	res, err := s.db.Exec(`INSERT INTO sessions (title, workdir, parent_session_id, split_from_message_id) VALUES (?, ?, ?, ?)`,
-		title, workdir, parentSessionID, splitFromMessageID)
+	res, err := s.db.Exec(`INSERT INTO sessions (title, workdir, parent_session_id, split_from_message_id, client_op_id) VALUES (?, ?, ?, ?, ?)`,
+		title, workdir, parentSessionID, splitFromMessageID, clientOpID)
 	if err != nil {
-		return Session{}, err
+		if clientOpID != "" && isUniqueConstraint(err) {
+			if existing, lerr := s.SessionByClientOpID(clientOpID); lerr == nil {
+				return Session{ID: existing.ID, Title: existing.Title}, true, nil
+			}
+		}
+		return Session{}, false, err
 	}
 	id, _ := res.LastInsertId()
-	return Session{ID: id, Title: title}, nil
+	return Session{ID: id, Title: title}, false, nil
+}
+
+// SessionByClientOpID 按调用方操作标识查询会话。
+func (s *Store) SessionByClientOpID(opID string) (SessionMeta, error) {
+	var m SessionMeta
+	opID = strings.TrimSpace(opID)
+	if opID == "" {
+		return m, sql.ErrNoRows
+	}
+	err := s.db.QueryRow(`SELECT id, title, workdir, parent_session_id, split_from_message_id, client_op_id, created_at FROM sessions WHERE client_op_id=?`, opID).
+		Scan(&m.ID, &m.Title, &m.Workdir, &m.ParentSessionID, &m.SplitFromMessageID, &m.ClientOpID, &m.CreatedAt)
+	return m, err
 }
 
 // GetSessionMeta 返回会话元数据。
 func (s *Store) GetSessionMeta(id int64) (SessionMeta, error) {
 	var m SessionMeta
-	err := s.db.QueryRow(`SELECT id, title, workdir, parent_session_id, split_from_message_id, created_at FROM sessions WHERE id=?`, id).
-		Scan(&m.ID, &m.Title, &m.Workdir, &m.ParentSessionID, &m.SplitFromMessageID, &m.CreatedAt)
+	err := s.db.QueryRow(`SELECT id, title, workdir, parent_session_id, split_from_message_id, client_op_id, created_at FROM sessions WHERE id=?`, id).
+		Scan(&m.ID, &m.Title, &m.Workdir, &m.ParentSessionID, &m.SplitFromMessageID, &m.ClientOpID, &m.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, sql.ErrNoRows
 	}
 	return m, err
+}
+
+func isUniqueConstraint(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") || strings.Contains(msg, "constraint failed")
 }
 
 // SetSessionWorkdir 更新会话工作目录。
@@ -267,7 +330,7 @@ func computeBoundaries(msgs []llm.Message) []BoundaryInfo {
 	for i := 0; i < len(msgs); i++ {
 		m := msgs[i]
 		switch {
-		case m.Role == llm.RoleUser && m.Name == "":
+		case m.Role == llm.RoleUser && (m.Name == "" || m.Name == "controller-input"):
 			out = append(out, BoundaryInfo{MessageID: m.ID, Kind: "user"})
 		case m.Role == llm.RoleAssistant && len(m.ToolCalls) == 0:
 			out = append(out, BoundaryInfo{MessageID: m.ID, Kind: "assistant_final"})
@@ -308,14 +371,31 @@ func (s *Store) SafeBoundaries(ctx context.Context, sessionID int64) ([]Boundary
 
 // SplitSession 按历史位置创建独立新会话：复制 <= fromMessageID 的原始消息并重映射边界 ID，原会话不变。
 func (s *Store) SplitSession(ctx context.Context, srcID, fromMessageID int64, workdir string) (Session, []llm.Message, error) {
-	_ = ctx
+	sess, copied, _, err := s.SplitSessionOp(ctx, srcID, fromMessageID, workdir, "")
+	return sess, copied, err
+}
+
+// SplitSessionOp 按可选 client_op_id 幂等分裂会话。重放时返回既有子会话及消息（replayed=true）。
+func (s *Store) SplitSessionOp(ctx context.Context, srcID, fromMessageID int64, workdir, clientOpID string) (Session, []llm.Message, bool, error) {
+	clientOpID = strings.TrimSpace(clientOpID)
+	if clientOpID != "" {
+		if existing, err := s.SessionByClientOpID(clientOpID); err == nil {
+			msgs, merr := s.LoadMessages(existing.ID)
+			if merr != nil {
+				return Session{}, nil, true, merr
+			}
+			return Session{ID: existing.ID, Title: existing.Title}, msgs, true, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return Session{}, nil, false, err
+		}
+	}
 	src, err := s.GetSessionMeta(srcID)
 	if err != nil {
-		return Session{}, nil, err
+		return Session{}, nil, false, err
 	}
 	msgs, err := s.LoadMessages(srcID)
 	if err != nil {
-		return Session{}, nil, err
+		return Session{}, nil, false, err
 	}
 	boundaries := computeBoundaries(msgs)
 	kind := ""
@@ -326,7 +406,7 @@ func (s *Store) SplitSession(ctx context.Context, srcID, fromMessageID int64, wo
 		}
 	}
 	if kind == "" {
-		return Session{}, nil, fmt.Errorf("%w: 消息 #%d 不是安全的执行边界（需为完整工具组末尾、用户输入或最终助手回复）", ErrUnsafeBoundary, fromMessageID)
+		return Session{}, nil, false, fmt.Errorf("%w: 消息 #%d 不是安全的执行边界（需为完整工具组末尾、用户输入或最终助手回复）", ErrUnsafeBoundary, fromMessageID)
 	}
 	title := normalizeTitle(fmt.Sprintf("split #%d@#%d", srcID, fromMessageID))
 	inheritedBootstrap := ""
@@ -335,13 +415,19 @@ func (s *Store) SplitSession(ctx context.Context, srcID, fromMessageID int64, wo
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return Session{}, nil, err
+		return Session{}, nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.Exec(`INSERT INTO sessions (title, workdir, parent_session_id, split_from_message_id, bootstrap_snapshot) VALUES (?, ?, ?, ?, ?)`,
-		title, workdir, srcID, fromMessageID, inheritedBootstrap)
+	res, err := tx.Exec(`INSERT INTO sessions (title, workdir, parent_session_id, split_from_message_id, bootstrap_snapshot, client_op_id) VALUES (?, ?, ?, ?, ?, ?)`,
+		title, workdir, srcID, fromMessageID, inheritedBootstrap, clientOpID)
 	if err != nil {
-		return Session{}, nil, err
+		if clientOpID != "" && isUniqueConstraint(err) {
+			if existing, lerr := s.SessionByClientOpID(clientOpID); lerr == nil {
+				emsgs, merr := s.LoadMessages(existing.ID)
+				return Session{ID: existing.ID, Title: existing.Title}, emsgs, true, merr
+			}
+		}
+		return Session{}, nil, false, err
 	}
 	newID, _ := res.LastInsertId()
 	mapping := make(map[int64]int64)
@@ -373,7 +459,7 @@ func (s *Store) SplitSession(ctx context.Context, srcID, fromMessageID int64, wo
 		if len(m.ToolCalls) > 0 {
 			b, err := json.Marshal(m.ToolCalls)
 			if err != nil {
-				return Session{}, nil, err
+				return Session{}, nil, false, err
 			}
 			tc = string(b)
 		}
@@ -382,7 +468,7 @@ func (s *Store) SplitSession(ctx context.Context, srcID, fromMessageID int64, wo
 		if err := tx.QueryRow(`INSERT INTO messages (session_id, role, content, reasoning_content, tool_calls, tool_call_id, name, truncated)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id, created_at`,
 			newID, m.Role, content, m.ReasoningContent, tc, m.ToolCallID, m.Name, m.Truncated).Scan(&newMsgID, &newCreated); err != nil {
-			return Session{}, nil, err
+			return Session{}, nil, false, err
 		}
 		mapping[m.ID] = newMsgID
 		nm := m
@@ -392,10 +478,11 @@ func (s *Store) SplitSession(ctx context.Context, srcID, fromMessageID int64, wo
 		copied = append(copied, nm)
 	}
 	if err := tx.Commit(); err != nil {
-		return Session{}, nil, err
+		return Session{}, nil, false, err
 	}
+	_ = ctx
 	_ = src
-	return Session{ID: newID, Title: title}, copied, nil
+	return Session{ID: newID, Title: title}, copied, false, nil
 }
 
 // ErrUnsafeBoundary 分裂位置不在安全执行边界。
@@ -419,31 +506,77 @@ type RunUsage struct {
 
 // RunRecord 运行记录。
 type RunRecord struct {
-	ID            int64    `json:"id"`
-	SessionID     int64    `json:"session_id"`
-	PromptName    string   `json:"prompt_name"`
-	Status        string   `json:"status"`
-	Error         string   `json:"error"`
-	Answer        string   `json:"answer"`
-	StartedAt     string   `json:"started_at"`
-	EndedAt       string   `json:"ended_at"`
-	DurationMS    int64    `json:"duration_ms"`
-	PID           int      `json:"pid"`
-	BudgetTokens  int64    `json:"budget_tokens"`
-	BudgetSeconds int      `json:"budget_seconds"`
-	Usage         RunUsage `json:"usage"`
-	ModelConfig   string   `json:"model_config"`
-	PausePolicy   string   `json:"pause_policy"`
+	ID               int64    `json:"id"`
+	SessionID        int64    `json:"session_id"`
+	PromptName       string   `json:"prompt_name"`
+	Status           string   `json:"status"`
+	Error            string   `json:"error"`
+	Answer           string   `json:"answer"`
+	StartedAt        string   `json:"started_at"`
+	EndedAt          string   `json:"ended_at"`
+	DurationMS       int64    `json:"duration_ms"`
+	PID              int      `json:"pid"`
+	BudgetTokens     int64    `json:"budget_tokens"`
+	BudgetSeconds    int      `json:"budget_seconds"`
+	Usage            RunUsage `json:"usage"`
+	ModelConfig      string   `json:"model_config"`
+	PausePolicy      string   `json:"pause_policy"`
+	ClientOpID       string   `json:"client_op_id,omitempty"`
+	SubagentsSpawned int64    `json:"subagents_spawned"`
+	TokenOvershoot   int64    `json:"token_overshoot"`
 }
 
 // CreateRun 创建运行记录（初始 waiting）。
 func (s *Store) CreateRun(sessionID int64, promptName, pausePolicy string, budgetTokens int64, budgetSeconds int) (int64, error) {
-	res, err := s.db.Exec(`INSERT INTO runs (session_id, prompt_name, status, pause_policy, budget_tokens, budget_seconds, pid)
-		VALUES (?, ?, 'waiting', ?, ?, ?, ?)`, sessionID, promptName, pausePolicy, budgetTokens, budgetSeconds, os.Getpid())
-	if err != nil {
-		return 0, err
+	id, _, err := s.CreateRunOp(sessionID, promptName, pausePolicy, budgetTokens, budgetSeconds, "")
+	return id, err
+}
+
+// CreateRunOp 按可选 client_op_id 幂等创建运行记录。
+func (s *Store) CreateRunOp(sessionID int64, promptName, pausePolicy string, budgetTokens int64, budgetSeconds int, clientOpID string) (int64, bool, error) {
+	clientOpID = strings.TrimSpace(clientOpID)
+	if clientOpID != "" {
+		if existing, err := s.RunByClientOpID(clientOpID); err == nil {
+			return existing.ID, true, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return 0, false, err
+		}
 	}
-	return res.LastInsertId()
+	res, err := s.db.Exec(`INSERT INTO runs (session_id, prompt_name, status, pause_policy, budget_tokens, budget_seconds, pid, client_op_id)
+		VALUES (?, ?, 'waiting', ?, ?, ?, ?, ?)`, sessionID, promptName, pausePolicy, budgetTokens, budgetSeconds, os.Getpid(), clientOpID)
+	if err != nil {
+		if clientOpID != "" && isUniqueConstraint(err) {
+			if existing, lerr := s.RunByClientOpID(clientOpID); lerr == nil {
+				return existing.ID, true, nil
+			}
+		}
+		return 0, false, err
+	}
+	id, err := res.LastInsertId()
+	return id, false, err
+}
+
+// SetRunExtras 写入运行的超额用量与子代理创建次数。
+func (s *Store) SetRunExtras(runID, tokenOvershoot, subagentsSpawned int64) error {
+	_, err := s.db.Exec(`UPDATE runs SET token_overshoot=?, subagents_spawned=? WHERE id=?`, tokenOvershoot, subagentsSpawned, runID)
+	return err
+}
+
+// RunByClientOpID 按调用方操作标识查询运行记录。
+func (s *Store) RunByClientOpID(opID string) (*RunRecord, error) {
+	opID = strings.TrimSpace(opID)
+	if opID == "" {
+		return nil, sql.ErrNoRows
+	}
+	row := s.db.QueryRow(`SELECT `+runColumns+` FROM runs WHERE client_op_id=?`, opID)
+	r, err := scanRun(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, sql.ErrNoRows
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
 }
 
 // SetRunStarted 标记运行进入 running 并记录进程号。
@@ -477,13 +610,14 @@ func (s *Store) SetRunModelConfig(runID int64, configJSON string) error {
 
 const runColumns = `id, session_id, prompt_name, status, COALESCE(error,''), COALESCE(answer,''), started_at, COALESCE(ended_at,''), duration_ms, pid,
 	budget_tokens, budget_seconds, usage_prompt_tokens, usage_cached_tokens, usage_completion_tokens, usage_total_tokens,
-	requests, tool_calls, unknown_usage_requests, model_config, pause_policy`
+	requests, tool_calls, unknown_usage_requests, model_config, pause_policy, client_op_id, subagents_spawned, token_overshoot`
 
 func scanRun(scan func(...any) error) (RunRecord, error) {
 	var r RunRecord
 	err := scan(&r.ID, &r.SessionID, &r.PromptName, &r.Status, &r.Error, &r.Answer, &r.StartedAt, &r.EndedAt, &r.DurationMS, &r.PID,
 		&r.BudgetTokens, &r.BudgetSeconds, &r.Usage.PromptTokens, &r.Usage.CachedTokens, &r.Usage.CompletionTokens, &r.Usage.TotalTokens,
-		&r.Usage.Requests, &r.Usage.ToolCalls, &r.Usage.UnknownReqs, &r.ModelConfig, &r.PausePolicy)
+		&r.Usage.Requests, &r.Usage.ToolCalls, &r.Usage.UnknownReqs, &r.ModelConfig, &r.PausePolicy,
+		&r.ClientOpID, &r.SubagentsSpawned, &r.TokenOvershoot)
 	return r, err
 }
 
@@ -694,6 +828,25 @@ func (s *Store) ListRequests(sessionID, runID int64, limit int) ([]RequestRecord
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// RequestStatusCounts 统计指定会话或运行下未结算（pending）和结果未知（unknown）的请求数。
+func (s *Store) RequestStatusCounts(sessionID, runID int64) (pending, unknownStatus int, err error) {
+	where := "1=1"
+	var args []any
+	if sessionID > 0 {
+		where += " AND session_id=?"
+		args = append(args, sessionID)
+	}
+	if runID > 0 {
+		where += " AND run_id=?"
+		args = append(args, runID)
+	}
+	err = s.db.QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status='unknown' THEN 1 ELSE 0 END), 0)
+		FROM requests WHERE `+where, args...).Scan(&pending, &unknownStatus)
+	return pending, unknownStatus, err
 }
 
 // GetRequest 按 ID 查询请求记录。

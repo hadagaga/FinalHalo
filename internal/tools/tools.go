@@ -137,7 +137,13 @@ func mustAbs(p string) string {
 
 // DefinitionsFor 按运行上下文返回可见工具集：子代理仅可通过 agent 查询自身预算。
 func DefinitionsFor(isSubagent bool) []llm.Tool {
-	return []llm.Tool{
+	return DefinitionsWithOptions(isSubagent, true)
+}
+
+// DefinitionsWithOptions 按运行上下文与子代理授权返回可见工具集。
+// 当 !isSubagent && !allowSubagents 时，完全隐藏 agent 工具。
+func DefinitionsWithOptions(isSubagent, allowSubagents bool) []llm.Tool {
+	defs := []llm.Tool{
 		{
 			Type: "function",
 			Function: llm.ToolFunction{
@@ -201,8 +207,11 @@ func DefinitionsFor(isSubagent bool) []llm.Tool {
 				},
 			},
 		},
-		agentTool(isSubagent),
 	}
+	if isSubagent || allowSubagents {
+		defs = append(defs, agentTool(isSubagent))
+	}
+	return defs
 }
 
 // Execute 内置工具统一分发入口：分页和进程流已在源头限长，其余结果在此限长。

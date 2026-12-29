@@ -428,8 +428,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.picker.renameBuf += clean
 			} else if m.picker.confirmDelID == 0 {
 				m.picker.filter += clean
-				m.picker.cursor = 0
-				m.picker.offset = 0
+				m.picker.syncList(m.picker.visibleRowsForHeight(m.output.Height()), max(1, min(86, m.width)))
 			}
 			return m, nil
 		case m.searchOpen:
@@ -597,7 +596,7 @@ func (m model) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// 滚动快捷键（无需失焦输入框即可直接滚动历史）
 	case "pgup":
 		if m.output.YOffset() == 0 && m.historyBefore > 0 && m.client != nil && m.session > 0 {
-			rows, next, err := m.client.db.DisplayPage(m.client.ctx, m.session, m.historyBefore)
+			rows, next, err := m.client.displayPageBefore(m.session, m.historyBefore)
 			if err != nil {
 				m.appendEntry(entry{kind: entryError, text: err.Error()}, false)
 				return m, nil
@@ -979,9 +978,13 @@ func helpText() string {
   /sessions        打开交互式会话选择器（也可按 Ctrl+S）
   /resume <id>     恢复并切屏到指定会话
   /prompt [name]   查看或切换提示词模式（如 default / audit / judge）
-  /tools           展开/折叠工具参数与输出（也可按 Ctrl+O）
-  /mouse           切换鼠标滚轮捕获（默认关闭以支持直接划选复制）
+  /context         打开当前完整上下文审计视图（也可按 Ctrl+K）
+  /thinking        选择模型思考强度档位（也可按 Ctrl+T）
+  /tools [id]      展开/折叠工具参数与输出（也可按 Ctrl+O）
+  /sidebar         展开/收起子 Agent 侧边栏（也可按 Ctrl+B）
+  /mouse           切换鼠标滚轮捕获（默认开启：滚轮滚动 + 左键拖拽自动复制）
   /copy            复制最后一条助手回复到剪贴板
+  /code [n|list]   复制指定编号代码块（默认最后一个）
   /clear           清空当前屏幕（不删除本地会话）
   /help            查看帮助
   /exit | /quit    退出 TUI（也可按 Ctrl+C）

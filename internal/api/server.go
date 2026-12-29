@@ -90,28 +90,49 @@ type runOptions struct {
 	Text          string `json:"text"`
 	Prompt        string `json:"prompt"`
 	Workdir       string `json:"workdir"`
-	BudgetTokens  int64  `json:"budget_tokens"`
-	BudgetSeconds int    `json:"budget_seconds"`
+	BudgetTokens  *int64 `json:"budget_tokens,omitempty"`
+	BudgetSeconds *int   `json:"budget_seconds,omitempty"`
 	PausePolicy   string `json:"pause_policy"`
+	ClientOpID    string `json:"client_op_id,omitempty"`
 	Wait          bool   `json:"wait"`
 }
 
 type runResponse struct {
-	SessionID int64           `json:"session_id"`
-	RunID     int64           `json:"run_id"`
-	Status    string          `json:"status"`
-	Answer    string          `json:"answer,omitempty"`
-	Usage     *store.RunUsage `json:"usage,omitempty"`
-	Error     *string         `json:"error,omitempty"`
+	SessionID        int64           `json:"session_id"`
+	RunID            int64           `json:"run_id"`
+	Status           string          `json:"status"`
+	Answer           string          `json:"answer,omitempty"`
+	Usage            *store.RunUsage `json:"usage,omitempty"`
+	Error            *string         `json:"error,omitempty"`
+	ClientOpID       string          `json:"client_op_id,omitempty"`
+	Replayed         bool            `json:"replayed,omitempty"`
+	SubagentsSpawned int64           `json:"subagents_spawned"`
+	TokenOvershoot   int64           `json:"token_overshoot,omitempty"`
 }
 
 func newRunResponse(rec *store.RunRecord) runResponse {
-	resp := runResponse{SessionID: rec.SessionID, RunID: rec.ID, Status: rec.Status, Answer: rec.Answer, Usage: &rec.Usage}
+	resp := runResponse{
+		SessionID: rec.SessionID, RunID: rec.ID, Status: rec.Status,
+		Answer: rec.Answer, Usage: &rec.Usage, ClientOpID: rec.ClientOpID,
+		SubagentsSpawned: rec.SubagentsSpawned, TokenOvershoot: rec.TokenOvershoot,
+	}
 	if rec.Error != "" {
 		e := rec.Error
 		resp.Error = &e
 	}
 	return resp
+}
+
+func resolveClientOpID(r *http.Request, bodyOpID string) (string, error) {
+	hdr := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	body := strings.TrimSpace(bodyOpID)
+	if hdr != "" && body != "" && hdr != body {
+		return "", fmt.Errorf("%w: client_op_id 与 Idempotency-Key 不一致", errBadRequest)
+	}
+	if body != "" {
+		return body, nil
+	}
+	return hdr, nil
 }
 
 func normalizeWorkdir(dir string) (string, error) {
@@ -129,27 +150,44 @@ func normalizeWorkdir(dir string) (string, error) {
 	return abs, nil
 }
 
-func (s *Server) validateRunOptions(opts runOptions) (promptName, policy string, bt int64, bs int, ex agent.Exploration, err error) {
+func (s *Server) validateRunOptions(opts runOptions) (promptName string, prof prompt.Profile, policy string, bt int64, bs int, ex agent.Exploration, err error) {
 	if strings.TrimSpace(opts.Text) == "" {
-		return "", "", 0, 0, agent.Exploration{}, fmt.Errorf("%w: 任务文本为空", errBadRequest)
+		return "", prompt.Profile{}, "", 0, 0, agent.Exploration{}, fmt.Errorf("%w: 任务文本为空", errBadRequest)
 	}
 	policy = strings.TrimSpace(opts.PausePolicy)
 	if policy == "" {
 		policy = infra.PauseNone
 	}
 	if !infra.ValidPausePolicy(policy) {
-		return "", "", 0, 0, agent.Exploration{}, fmt.Errorf("%w: 无效 pause_policy %q", errBadRequest, policy)
+		return "", prompt.Profile{}, "", 0, 0, agent.Exploration{}, fmt.Errorf("%w: 无效 pause_policy %q", errBadRequest, policy)
 	}
-	bt = opts.BudgetTokens
-	if bt <= 0 {
+	if opts.BudgetTokens != nil {
+		if *opts.BudgetTokens <= 0 {
+			return "", prompt.Profile{}, "", 0, 0, agent.Exploration{}, fmt.Errorf("%w: budget_tokens 必须为正数", errBadRequest)
+		}
+		bt = *opts.BudgetTokens
+	} else {
 		bt = s.cfg.Exploration.RootTokens
 	}
-	bs = opts.BudgetSeconds
-	if bs <= 0 {
+	if opts.BudgetSeconds != nil {
+		if *opts.BudgetSeconds <= 0 {
+			return "", prompt.Profile{}, "", 0, 0, agent.Exploration{}, fmt.Errorf("%w: budget_seconds 必须为正数", errBadRequest)
+		}
+		bs = *opts.BudgetSeconds
+	} else {
 		bs = s.cfg.Exploration.RootSeconds
 	}
 	if bt <= 0 || bs <= 0 {
-		return "", "", 0, 0, agent.Exploration{}, fmt.Errorf("%w: budget_tokens/budget_seconds 必须为正数", errBadRequest)
+		return "", prompt.Profile{}, "", 0, 0, agent.Exploration{}, fmt.Errorf("%w: budget_tokens/budget_seconds 必须为正数", errBadRequest)
+	}
+	promptName = strings.TrimSpace(opts.Prompt)
+	if promptName == "" {
+		promptName = prompt.DefaultName
+	}
+	var ok bool
+	prof, ok = prompt.Lookup(promptName)
+	if !ok {
+		return "", prompt.Profile{}, "", 0, 0, agent.Exploration{}, fmt.Errorf("%w: 未知运行配置 prompt=%q", errBadRequest, promptName)
 	}
 	ex = agent.ExplorationFromConfig(s.cfg.Exploration)
 	ex.Limits.Tokens = bt
@@ -158,37 +196,43 @@ func (s *Server) validateRunOptions(opts runOptions) (promptName, policy string,
 		ex.Limits.ParentTokenReserve = bt / 10
 	}
 	if err := ex.Limits.Validate(); err != nil {
-		return "", "", 0, 0, agent.Exploration{}, fmt.Errorf("%w: 预算配置非法: %v", errBadRequest, err)
+		return "", prompt.Profile{}, "", 0, 0, agent.Exploration{}, fmt.Errorf("%w: 预算配置非法: %v", errBadRequest, err)
 	}
-	promptName = opts.Prompt
-	if strings.TrimSpace(promptName) == "" {
-		promptName = prompt.DefaultName
-	}
-	return promptName, policy, bt, bs, ex, nil
+	return promptName, prof, policy, bt, bs, ex, nil
 }
 
-// startRun 创建运行记录并在后台启动 Agent.Run；返回句柄供调用方等待/控制。
-func (s *Server) startRun(sessionID int64, opts runOptions) (*infra.RunHandle, error) {
+// startRun 创建运行记录并在后台启动 Agent.Run；命中 client_op_id 时返回既有运行记录（replayed）。
+func (s *Server) startRun(sessionID int64, opts runOptions) (*infra.RunHandle, *store.RunRecord, error) {
 	if sessionID <= 0 {
-		return nil, fmt.Errorf("%w: 需要 session_id", errBadRequest)
+		return nil, nil, fmt.Errorf("%w: 需要 session_id", errBadRequest)
 	}
-	promptName, policy, bt, bs, ex, err := s.validateRunOptions(opts)
+	if opID := strings.TrimSpace(opts.ClientOpID); opID != "" {
+		if existing, err := s.db.RunByClientOpID(opID); err == nil {
+			if existing.SessionID != sessionID {
+				return nil, nil, fmt.Errorf("%w: client_op_id=%q 已绑定到会话 #%d", infra.ErrConflict, opID, existing.SessionID)
+			}
+			return nil, existing, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, err
+		}
+	}
+	promptName, prof, policy, bt, bs, ex, err := s.validateRunOptions(opts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	meta, err := s.db.GetSessionMeta(sessionID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if s.eng.ActiveRun(sessionID) != nil {
-		return nil, fmt.Errorf("%w: 会话 #%d 正在运行", infra.ErrSessionBusy, sessionID)
+		return nil, nil, fmt.Errorf("%w: 会话 #%d 正在运行", infra.ErrSessionBusy, sessionID)
 	}
 	workdir := strings.TrimSpace(opts.Workdir)
 	updateWorkdir := false
 	if workdir != "" {
 		abs, err := normalizeWorkdir(workdir)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		workdir = abs
 		updateWorkdir = true
@@ -196,25 +240,45 @@ func (s *Server) startRun(sessionID int64, opts runOptions) (*infra.RunHandle, e
 		workdir = meta.Workdir
 	}
 
-	h, err := s.eng.BeginRun(sessionID, promptName, policy, bt, bs)
+	h, existingID, err := s.eng.BeginRunOp(sessionID, promptName, policy, bt, bs, opts.ClientOpID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if h == nil && existingID > 0 {
+		rec, rerr := s.db.GetRun(existingID)
+		if rerr != nil {
+			return nil, nil, rerr
+		}
+		if rec.SessionID != sessionID {
+			return nil, nil, fmt.Errorf("%w: client_op_id=%q 已绑定到会话 #%d", infra.ErrConflict, opts.ClientOpID, rec.SessionID)
+		}
+		return nil, rec, nil
 	}
 	if updateWorkdir {
 		if err := s.db.SetSessionWorkdir(sessionID, workdir); err != nil {
 			h.Finish("failed", err.Error(), "", store.RunUsage{}, 0)
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	tools.SetSessionWorkdir(sessionID, workdir)
 	ctx, cancel := context.WithCancel(s.ctx)
 	h.SetCancel(cancel)
+	allowSubagents := !prof.DisableSubagents
 	h.SetConfigMeta(map[string]any{
 		"context_window":    s.cfg.Context.ContextWindow,
 		"max_output_tokens": s.cfg.Context.MaxOutputTokens,
 		"keep_recent":       s.cfg.Context.KeepRecent,
 		"budget_tokens":     bt,
 		"budget_seconds":    bs,
+		"allow_tools":       prof.ToolCall,
+		"allow_subagents":   allowSubagents,
+		"once":              prof.Once,
+		"permissions": map[string]any{
+			"allow_tools":     prof.ToolCall,
+			"allow_subagents": allowSubagents,
+			"once":            prof.Once,
+		},
+		"client_op_id": h.ClientOpID,
 	})
 	runCtx := h.WithContext(ctx)
 	h.MarkRunning()
@@ -225,12 +289,15 @@ func (s *Server) startRun(sessionID int64, opts runOptions) (*infra.RunHandle, e
 		start := time.Now()
 		var snap budget.PoolSnapshot
 		answer, runErr := s.ag.RunWithExploration(runCtx, sessionID, opts.Text, promptName, ex, agent.Callbacks{
-			OnSettled: func(p budget.PoolSnapshot) { snap = p },
+			OnSettled: func(p budget.PoolSnapshot) {
+				snap = p
+				h.SetTokenOvershoot(p.TokenOvershoot)
+			},
 		})
 		status, errStr := classifyRunError(runCtx, h, runErr, snap)
 		h.Finish(status, errStr, answer, infra.RunUsage(snap), time.Since(start).Milliseconds())
 	}()
-	return h, nil
+	return h, nil, nil
 }
 
 func classifyRunError(ctx context.Context, h *infra.RunHandle, err error, snap budget.PoolSnapshot) (string, string) {
@@ -253,7 +320,7 @@ func classifyRunError(ctx context.Context, h *infra.RunHandle, err error, snap b
 
 func (s *Server) waitRun(r *http.Request, h *infra.RunHandle, opts runOptions) (bool, runResponse) {
 	if !opts.Wait {
-		resp := runResponse{SessionID: h.SessionID, RunID: h.RunID, Status: "running"}
+		resp := runResponse{SessionID: h.SessionID, RunID: h.RunID, Status: "running", ClientOpID: h.ClientOpID}
 		return false, resp
 	}
 	select {
@@ -282,7 +349,7 @@ func (s *Server) handleError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errBadRequest):
 		writeErr(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, infra.ErrSessionBusy):
+	case errors.Is(err, infra.ErrSessionBusy), errors.Is(err, infra.ErrConflict), errors.Is(err, infra.ErrBadState), errors.Is(err, infra.ErrRunFinished):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrUnsafeBoundary):
 		writeErr(w, http.StatusConflict, err.Error())

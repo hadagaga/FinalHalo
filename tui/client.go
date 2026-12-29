@@ -183,6 +183,10 @@ func (c *local) switchSession(id int64) tea.Msg {
 	return result
 }
 
+func (c *local) displayPageBefore(id, before int64) ([]llm.Message, int64, error) {
+	return c.db.DisplayPage(c.ctx, id, before)
+}
+
 func (c *local) submit(text, name string) error {
 	if c.session <= 0 {
 		return errors.New("会话尚未初始化")

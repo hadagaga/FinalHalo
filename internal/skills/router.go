@@ -65,6 +65,9 @@ var jsonFenceRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\[.*?\\])\\s*```")
 
 // ParseRouterJSON 校验模型返回的 JSON 数组，过滤幻觉名称与重复项，并从本地目录回填元数据。
 func ParseRouterJSON(raw string, list []Skill, top int) ([]Hit, error) {
+	if top <= 0 {
+		return nil, nil
+	}
 	s := strings.TrimSpace(raw)
 	if m := jsonFenceRe.FindStringSubmatch(s); len(m) == 2 {
 		s = m[1]

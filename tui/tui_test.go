@@ -62,7 +62,7 @@ func TestTUIStreamingDedupAndClear(t *testing.T) {
 	if assistantCount != 1 {
 		t.Fatalf("流式与定稿应合并为 1 条 assistant，got %d", assistantCount)
 	}
-	content := m.output.GetContent()
+	content := sanitize(m.output.GetContent())
 	if strings.Count(content, "第一段 第二段") != 1 {
 		t.Fatalf("定稿文本不应重复出现: %q", content)
 	}

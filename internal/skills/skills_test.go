@@ -71,6 +71,12 @@ func TestRouterJSON(t *testing.T) {
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("expected empty hits, got %+v err=%v", empty, err)
 	}
+	for _, top := range []int{0, -1} {
+		zero, err := ParseRouterJSON(`[{"name":"php-file-audit","reason":"LFI"}]`, list, top)
+		if err != nil || len(zero) != 0 {
+			t.Fatalf("top=%d expected no hits, got %+v err=%v", top, zero, err)
+		}
+	}
 }
 
 func TestSkillCacheNestedEdit(t *testing.T) {

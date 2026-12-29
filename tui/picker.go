@@ -1,10 +1,13 @@
-// picker — 交互式会话选择器（模态覆盖层）：支持搜索过滤、新建会话、切换恢复与滚轮选择。
+// picker — 交互式会话选择器与 Prompt 选择器。
+// 列表页、滚动与过滤视图由 bubbles/list 托管；这里仅保留会话直连操作（新建/删除确认/重命名）。
 package tui
 
 import (
 	"fmt"
+	"io"
 	"strings"
 
+	"charm.land/bubbles/v2/list"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -24,21 +27,66 @@ const (
 
 type pickerItem struct {
 	isNew   bool
+	current bool
 	session SessionInfo
 }
 
+func (i pickerItem) FilterValue() string {
+	if i.isNew {
+		return "新建会话"
+	}
+	return fmt.Sprintf("#%d %s", i.session.ID, i.session.Title)
+}
+
+func (i pickerItem) Title() string {
+	if i.isNew {
+		return "  + 新建会话"
+	}
+	cur := " "
+	if i.current {
+		cur = "*"
+	}
+	return fmt.Sprintf("%s #%-4d %s %3d条 %s", cur, i.session.ID, i.session.Title, i.session.Messages, oneLine(i.session.UpdatedAt, 19))
+}
+
+func (i pickerItem) Description() string { return "" }
+
+type sessionDelegate struct{}
+
+func (sessionDelegate) Height() int                         { return 1 }
+func (sessionDelegate) Spacing() int                        { return 0 }
+func (sessionDelegate) Update(tea.Msg, *list.Model) tea.Cmd { return nil }
+func (d sessionDelegate) Render(w io.Writer, m list.Model, index int, item list.Item) {
+	it, ok := item.(pickerItem)
+	if !ok {
+		return
+	}
+	row := padOrTruncate(sanitize(it.Title()), m.Width())
+	if index != m.Index() {
+		if it.current && !it.isNew {
+			row = stylePickerCur.Render(row)
+		}
+		fmt.Fprint(w, row)
+		return
+	}
+	runes := []rune(row)
+	if len(runes) > 0 {
+		runes[0] = '▸'
+	}
+	fmt.Fprint(w, stylePickerSel.Render(string(runes)))
+}
+
 type sessionPicker struct {
-	open          bool
-	loading       bool
-	err           string
-	sessions      []SessionInfo
-	filter        string
-	cursor        int
-	offset        int
-	currentID     int64
-	confirmDelID  int64  // 非 0 表示正在等待删除确认
-	renamingID    int64  // 非 0 表示正在重命名该会话
-	renameBuf     string // 重命名输入缓冲
+	open         bool
+	loading      bool
+	err          string
+	sessions     []SessionInfo
+	filter       string
+	currentID    int64
+	confirmDelID int64
+	renamingID   int64
+	renameBuf    string
+	list         list.Model
 }
 
 var (
@@ -51,17 +99,34 @@ var (
 	stylePickerCur   = lipgloss.NewStyle().Foreground(lipgloss.Color("71")).Bold(true)
 )
 
+func newSessionList() list.Model {
+	l := list.New(nil, sessionDelegate{}, 40, 10)
+	l.SetShowTitle(false)
+	l.SetShowStatusBar(false)
+	l.SetShowPagination(false)
+	l.SetShowHelp(false)
+	l.SetShowFilter(false)
+	l.DisableQuitKeybindings()
+	return l
+}
+
+func (p *sessionPicker) ensureList() {
+	if p.list.Width() == 0 {
+		p.list = newSessionList()
+	}
+}
+
 func (p *sessionPicker) openModal(currentID int64) {
+	p.ensureList()
 	p.open = true
 	p.loading = true
 	p.err = ""
 	p.filter = ""
-	p.cursor = 0
-	p.offset = 0
 	p.currentID = currentID
 	p.confirmDelID = 0
 	p.renamingID = 0
 	p.renameBuf = ""
+	p.syncList(10, 40)
 }
 
 func (p *sessionPicker) closeModal() {
@@ -79,7 +144,7 @@ func (p *sessionPicker) setSessions(list []SessionInfo, err error) {
 	}
 	p.err = ""
 	p.sessions = list
-	p.clampCursor(10)
+	p.syncList(10, 40)
 }
 
 func (p *sessionPicker) filteredItems() []pickerItem {
@@ -94,44 +159,42 @@ func (p *sessionPicker) filteredItems() []pickerItem {
 				continue
 			}
 		}
-		items = append(items, pickerItem{session: s})
+		items = append(items, pickerItem{session: s, current: s.ID == p.currentID})
 	}
 	return items
 }
 
-func (p *sessionPicker) clampCursor(visibleRows int) {
+func (p *sessionPicker) syncList(visibleRows, width int) {
+	p.ensureList()
 	items := p.filteredItems()
-	if len(items) == 0 {
-		p.cursor = 0
-		p.offset = 0
-		return
+	li := make([]list.Item, len(items))
+	for i, it := range items {
+		li[i] = it
 	}
-	if p.cursor < 0 {
-		p.cursor = 0
-	}
-	if p.cursor >= len(items) {
-		p.cursor = len(items) - 1
-	}
+	p.list.SetItems(li)
 	if visibleRows < 1 {
 		visibleRows = 1
 	}
-	if p.cursor < p.offset {
-		p.offset = p.cursor
+	if width < 1 {
+		width = 20
 	}
-	if p.cursor >= p.offset+visibleRows {
-		p.offset = p.cursor - visibleRows + 1
-	}
-	maxOff := max(0, len(items)-visibleRows)
-	if p.offset > maxOff {
-		p.offset = maxOff
-	}
-	if p.offset < 0 {
-		p.offset = 0
+	p.list.SetSize(width, visibleRows)
+	if len(items) > 0 {
+		p.list.Select(min(max(0, p.list.Index()), len(items)-1))
 	}
 }
 
+func (p *sessionPicker) selected() (pickerItem, bool) {
+	items := p.filteredItems()
+	if len(items) == 0 {
+		return pickerItem{}, false
+	}
+	idx := min(max(0, p.list.Index()), len(items)-1)
+	return items[idx], true
+}
+
 func (p *sessionPicker) handleKey(msg tea.KeyPressMsg, visibleRows int) (pickerAction, int64) {
-	// 1. 删除二次确认模式
+	p.ensureList()
 	if p.confirmDelID > 0 {
 		switch msg.String() {
 		case "y", "Y", "enter":
@@ -140,18 +203,13 @@ func (p *sessionPicker) handleKey(msg tea.KeyPressMsg, visibleRows int) (pickerA
 			return pickerDelete, id
 		case "n", "N", "esc":
 			p.confirmDelID = 0
-			return pickerNone, 0
 		}
 		return pickerNone, 0
 	}
-
-	// 2. 内联重命名模式
 	if p.renamingID > 0 {
 		switch msg.String() {
 		case "esc":
-			p.renamingID = 0
-			p.renameBuf = ""
-			return pickerNone, 0
+			p.renamingID, p.renameBuf = 0, ""
 		case "enter":
 			id := p.renamingID
 			p.renamingID = 0
@@ -160,14 +218,13 @@ func (p *sessionPicker) handleKey(msg tea.KeyPressMsg, visibleRows int) (pickerA
 			if r := []rune(p.renameBuf); len(r) > 0 {
 				p.renameBuf = string(r[:len(r)-1])
 			}
-			return pickerNone, 0
 		default:
 			k := msg.Key()
 			if k.Text != "" && !k.Mod.Contains(tea.ModCtrl) && !k.Mod.Contains(tea.ModAlt) {
 				p.renameBuf += k.Text
 			}
-			return pickerNone, 0
 		}
+		return pickerNone, 0
 	}
 
 	switch msg.String() {
@@ -175,64 +232,52 @@ func (p *sessionPicker) handleKey(msg tea.KeyPressMsg, visibleRows int) (pickerA
 		p.closeModal()
 		return pickerClose, 0
 	case "ctrl+r":
-		p.loading = true
-		p.err = ""
+		p.loading, p.err = true, ""
 		return pickerRefresh, 0
 	case "ctrl+x":
-		items := p.filteredItems()
-		if p.cursor >= 0 && p.cursor < len(items) && !items[p.cursor].isNew {
-			p.confirmDelID = items[p.cursor].session.ID
+		if it, ok := p.selected(); ok && !it.isNew {
+			p.confirmDelID = it.session.ID
 		}
 		return pickerNone, 0
 	case "ctrl+e":
-		items := p.filteredItems()
-		if p.cursor >= 0 && p.cursor < len(items) && !items[p.cursor].isNew {
-			p.renamingID = items[p.cursor].session.ID
-			p.renameBuf = strings.TrimSpace(sanitize(items[p.cursor].session.Title))
+		if it, ok := p.selected(); ok && !it.isNew {
+			p.renamingID = it.session.ID
+			p.renameBuf = strings.TrimSpace(sanitize(it.session.Title))
 		}
 		return pickerNone, 0
 	case "up", "ctrl+p":
-		p.cursor--
-		p.clampCursor(visibleRows)
+		p.list.CursorUp()
 		return pickerNone, 0
 	case "down", "ctrl+n":
-		p.cursor++
-		p.clampCursor(visibleRows)
+		p.list.CursorDown()
 		return pickerNone, 0
 	case "pgup":
-		p.cursor -= max(1, visibleRows/2)
-		p.clampCursor(visibleRows)
+		p.list.PrevPage()
 		return pickerNone, 0
 	case "pgdown":
-		p.cursor += max(1, visibleRows/2)
-		p.clampCursor(visibleRows)
+		p.list.NextPage()
 		return pickerNone, 0
 	case "enter":
-		items := p.filteredItems()
-		if len(items) == 0 || p.cursor < 0 || p.cursor >= len(items) {
+		it, ok := p.selected()
+		if !ok {
 			return pickerNone, 0
 		}
-		sel := items[p.cursor]
 		p.closeModal()
-		if sel.isNew {
+		if it.isNew {
 			return pickerNew, 0
 		}
-		return pickerResume, sel.session.ID
+		return pickerResume, it.session.ID
 	case "backspace":
 		if r := []rune(p.filter); len(r) > 0 {
 			p.filter = string(r[:len(r)-1])
-			p.cursor = 0
-			p.offset = 0
-			p.clampCursor(visibleRows)
+			p.syncList(visibleRows, p.list.Width())
 		}
 		return pickerNone, 0
 	default:
 		k := msg.Key()
 		if k.Text != "" && !k.Mod.Contains(tea.ModCtrl) && !k.Mod.Contains(tea.ModAlt) {
 			p.filter += k.Text
-			p.cursor = 0
-			p.offset = 0
-			p.clampCursor(visibleRows)
+			p.syncList(visibleRows, p.list.Width())
 		}
 		return pickerNone, 0
 	}
@@ -241,12 +286,11 @@ func (p *sessionPicker) handleKey(msg tea.KeyPressMsg, visibleRows int) (pickerA
 func (p *sessionPicker) handleWheel(msg tea.MouseWheelMsg, visibleRows int) {
 	switch msg.Button {
 	case tea.MouseWheelUp:
-		p.cursor--
-		p.clampCursor(visibleRows)
+		p.list.CursorUp()
 	case tea.MouseWheelDown:
-		p.cursor++
-		p.clampCursor(visibleRows)
+		p.list.CursorDown()
 	}
+	_ = visibleRows
 }
 
 func (p *sessionPicker) visibleRowsForHeight(areaHeight int) int {
@@ -267,67 +311,33 @@ func (p *sessionPicker) View(areaWidth, areaHeight int) string {
 		innerW -= 6
 	}
 	visRows := p.visibleRowsForHeight(areaHeight)
-	p.clampCursor(visRows)
+	p.syncList(visRows, max(1, innerW))
 
-	var lines []string
 	header := "筛选: " + sanitize(p.filter) + "▏"
-	if p.confirmDelID > 0 {
+	switch {
+	case p.confirmDelID > 0:
 		header = fmt.Sprintf("确认删除会话 #%d？按 y/Enter 确认，Esc 取消", p.confirmDelID)
-	} else if p.renamingID > 0 {
+	case p.renamingID > 0:
 		header = fmt.Sprintf("重命名 #%d: %s▏（Enter 保存，Esc 取消）", p.renamingID, sanitize(p.renameBuf))
-	} else if p.err != "" {
+	case p.err != "":
 		header = "加载失败: " + sanitize(p.err)
-	} else if p.loading {
+	case p.loading:
 		header += " 加载中…"
 	}
+	lines := []string{}
 	if areaHeight > 1 {
 		lines = append(lines, stylePickerTitle.Render(ansi.Truncate(header, innerW, "…")))
 	}
-
-	items := p.filteredItems()
-	end := min(len(items), p.offset+visRows)
-	if len(items) == 0 {
-		lines = append(lines, styleDim.Render("  (无匹配会话)"))
-	} else {
-		for idx := p.offset; idx < end; idx++ {
-			it := items[idx]
-			selected := idx == p.cursor
-			var row string
-			if it.isNew {
-				row = "  + 新建会话"
-			} else {
-				curMark := " "
-				if it.session.ID == p.currentID {
-					curMark = "*"
-				}
-				name := strings.TrimSpace(sanitize(it.session.Title))
-				if name == "" {
-					name = "（无标题）"
-				}
-				titleWidth := max(12, innerW-36)
-				name = padOrTruncate(name, titleWidth)
-				row = fmt.Sprintf("%s #%-4d %s %3d条 %s",
-					curMark, it.session.ID, name, it.session.Messages, oneLine(it.session.UpdatedAt, 19))
-			}
-			row = padOrTruncate(row, innerW)
-			if selected {
-				runes := []rune(row)
-				if len(runes) > 0 {
-					runes[0] = '▸'
-				}
-				lines = append(lines, stylePickerSel.Render(string(runes)))
-			} else if !it.isNew && it.session.ID == p.currentID {
-				lines = append(lines, stylePickerCur.Render(row))
-			} else {
-				lines = append(lines, row)
-			}
-		}
+	listView := strings.TrimRight(p.list.View(), "\n")
+	if len(p.filteredItems()) == 0 {
+		listView = styleDim.Render("  (无匹配会话)")
 	}
-
+	if listView != "" {
+		lines = append(lines, strings.Split(listView, "\n")...)
+	}
 	if !compact {
 		lines = append(lines, "", styleDim.Render(ansi.Truncate("↑/↓ 选择 · Enter 确认 · Ctrl+E 重命名 · Ctrl+X 删除 · Ctrl+R 刷新 · Esc 关闭", innerW, "…")))
 	}
-
 	box := boxStyle.Width(boxW).Render(strings.Join(lines, "\n"))
 	return lipgloss.Place(areaWidth, areaHeight, lipgloss.Center, lipgloss.Center, box)
 }
@@ -359,9 +369,7 @@ func (pp *promptPicker) openModal(current string, opts []promptOption) {
 	}
 }
 
-func (pp *promptPicker) closeModal() {
-	pp.open = false
-}
+func (pp *promptPicker) closeModal() { pp.open = false }
 
 func (pp *promptPicker) handleKey(msg tea.KeyPressMsg) (selected string, closed bool) {
 	switch msg.String() {
