@@ -20,6 +20,8 @@ import (
 	"github.com/hadagaga/FinalHalo/internal/tools"
 )
 
+var errEmptyAnswer = errors.New("模型未返回有效内容")
+
 type result struct {
 	Session  int64          `json:"session_id"`
 	Status   string         `json:"status"`
@@ -227,6 +229,9 @@ func (r *result) execute(ctx context.Context, a *agent.Agent, db *store.Store, i
 		*snap = s
 		h.SetTokenOvershoot(s.TokenOvershoot)
 	}})
+	if runErr == nil && strings.TrimSpace(r.Answer) == "" {
+		runErr = errEmptyAnswer
+	}
 	_, status := taskStatus(ctx, runErr, snap.Deadline)
 	var errStr string
 	if runErr != nil {

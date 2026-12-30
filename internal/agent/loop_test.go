@@ -1294,3 +1294,13 @@ func TestRunUsesPersistedAndContextWorkdirIsolation(t *testing.T) {
 		t.Fatalf("context workdir did not win over global: %q want %q", got, ctxDir)
 	}
 }
+
+func TestRunOnceEmptyReplyFails(t *testing.T) {
+	s := newScriptable(t, contentChunks("   \n\t  "))
+	a, _ := newTestAgent(t, s)
+	var gotErr error
+	out, err := a.RunOnce(t.Context(), "hi", "judge", Callbacks{OnError: func(e error) { gotErr = e }})
+	if !errors.Is(err, errEmptyReply) || !errors.Is(gotErr, errEmptyReply) || out != "" {
+		t.Fatalf("expected errEmptyReply, got out=%q err=%v cbErr=%v", out, err, gotErr)
+	}
+}

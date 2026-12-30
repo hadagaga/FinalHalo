@@ -35,6 +35,8 @@ const maxUnbudgetedIterations = 256
 // maxReactivePerRun 单次 Run 允许的溢出 Reactive 重试上限，防异常配置反复重压。
 const maxReactivePerRun = 3
 
+var errEmptyReply = errors.New("模型未返回有效内容或工具调用")
+
 // Callbacks Agent 对外的事件回调。
 // Metrics 实时运行指标快照（供 TUI 状态栏展示 Token 消耗、上下文占比与探索预算进度）。
 type Metrics struct {
@@ -839,9 +841,8 @@ func (a *Agent) run(ctx context.Context, sessionID int64, userText, promptName s
 			"duration_ms", time.Since(llmT0).Milliseconds(),
 		)
 		if len(reply.ToolCalls) == 0 && strings.TrimSpace(reply.Content) == "" {
-			err := errors.New("模型未返回有效内容或工具调用")
-			emitError(cb, err)
-			return "", err
+			emitError(cb, errEmptyReply)
+			return "", errEmptyReply
 		}
 		for j := range working {
 			working[j].Pending = false
@@ -1002,6 +1003,11 @@ func (a *Agent) RunOnce(ctx context.Context, userText, promptName string, cb Cal
 	}
 
 	if len(reply.ToolCalls) == 0 {
+		if strings.TrimSpace(reply.Content) == "" {
+			log.Warn("RunOnce 空回复", "event", "run_once.finish", "prompt", promptName, "tool_calls", 0, "reply_bytes", len(reply.Content), "duration_ms", time.Since(t0).Milliseconds(), "err", errEmptyReply)
+			emitError(cb, errEmptyReply)
+			return "", errEmptyReply
+		}
 		log.Info("RunOnce 完成", "event", "run_once.finish", "prompt", promptName, "tool_calls", 0, "reply_bytes", len(reply.Content), "duration_ms", time.Since(t0).Milliseconds())
 		if cb.OnAssistant != nil {
 			cb.OnAssistant(reply.Content)

@@ -291,6 +291,9 @@ func (s *Server) startRun(sessionID int64, opts runOptions) (*infra.RunHandle, *
 				h.SetTokenOvershoot(p.TokenOvershoot)
 			},
 		})
+		if runErr == nil && strings.TrimSpace(answer) == "" {
+			runErr = errors.New("模型未返回有效内容或工具调用")
+		}
 		status, errStr := classifyRunError(runCtx, h, runErr, snap)
 		h.Finish(status, errStr, answer, infra.RunUsage(snap), time.Since(start).Milliseconds())
 	}()

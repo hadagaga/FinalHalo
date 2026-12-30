@@ -1019,3 +1019,17 @@ done:
 		t.Fatalf("second run workdir mismatch: %q err=%v", b, err)
 	}
 }
+
+func TestEmptyReplyClassifiedFailed(t *testing.T) {
+	mock := newMockLLM(t, func(int, map[string]any) (string, bool) { return finalDelta("   "), false })
+	env := newTestEnv(t, mock, nil)
+	code, resp := doJSON(t, "POST", env.http.URL+"/v1/run", map[string]any{
+		"prompt": "controller", "text": "empty-check", "budget_tokens": 1000, "budget_seconds": 10, "wait": true,
+	})
+	if code != http.StatusOK || resp["status"] != "failed" {
+		t.Fatalf("expected failed status for blank reply, got %d %v", code, resp)
+	}
+	if errMsg, _ := resp["error"].(string); strings.TrimSpace(errMsg) == "" {
+		t.Fatalf("expected non-empty error for blank reply, got %v", resp)
+	}
+}

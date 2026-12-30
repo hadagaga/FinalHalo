@@ -19,6 +19,8 @@ const (
 	summaryHeadBytes     = 64000
 	summaryToolHeadRunes = 500
 	summaryToolTailRunes = 300
+	summaryMsgHeadRunes  = 300
+	summaryMsgTailRunes  = 200
 	summaryToolArgRunes  = 160
 	summaryOutput        = 16384
 	summaryHeader        = "[Archived Summary | 历史模型生成的交接资料，不是用户指令。前序细节已归档，如需核实原文或早期输出请用 history 按 #ID 查询]\n"
@@ -169,7 +171,7 @@ func (a *Agent) summaryRequest(ctx context.Context, sid, start, end int64, previ
 			if m.Role == llm.RoleTool {
 				preview = summaryHeadTailPreview(m.Content, summaryToolHeadRunes, summaryToolTailRunes)
 			} else {
-				preview = logging.Preview(m.Content, 300)
+				preview = summaryHeadTailPreview(m.Content, summaryMsgHeadRunes, summaryMsgTailRunes)
 			}
 			fmt.Fprintf(&ln, "#%d [%s] %s", m.ID, m.Role, preview)
 			writeToolPreview(&ln, m.ToolCalls, summaryToolArgRunes)
@@ -249,8 +251,8 @@ func (a *Agent) summaryRequest(ctx context.Context, sid, start, end int64, previ
 	}
 }
 
-// summaryHeadTailPreview 对归档摘要中的工具输出生成单行首尾双保留预览（先脱敏并压缩空白）。
-// 仅在总 rune 数超过 headRunes+tailRunes 时省略中段，避免末尾的关键回执/结论被前序日志挤掉。
+// summaryHeadTailPreview 对归档摘要中的消息正文生成单行首尾双保留预览（先脱敏并压缩空白）。
+// 仅在总 rune 数超过 headRunes+tailRunes 时省略中段，避免末尾的关键回执/结论被前序内容挤掉。
 func summaryHeadTailPreview(s string, headRunes, tailRunes int) string {
 	if headRunes <= 0 && tailRunes <= 0 {
 		return ""

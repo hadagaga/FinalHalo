@@ -768,3 +768,31 @@ func TestBudgetMilestonePushAndCooldown(t *testing.T) {
 		}
 	})
 }
+
+func TestSummaryNonToolHeadTail(t *testing.T) {
+	a, db := newTestAgent(t, newScriptable(t))
+	sess, _ := db.NewSession("")
+	longMsg := "MSG_HEAD_MARKER " + strings.Repeat("中", 600) + " MSG_TAIL_MARKER"
+	shortMsg := "SHORT_HEAD " + strings.Repeat("文", 350) + " SHORT_TAIL"
+	if err := db.SaveMessages(sess.ID, []llm.Message{
+		{Role: llm.RoleAssistant, Content: longMsg},
+		{Role: llm.RoleUser, Content: shortMsg},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req := a.summaryRequest(t.Context(), sess.ID, 0, 3, "", summaryMaxBytes, newSummaryAudit())
+	if req == nil {
+		t.Fatal("nil summary request")
+	}
+	body := req[1].Content
+	for _, want := range []string{"MSG_HEAD_MARKER", "MSG_TAIL_MARKER", "SHORT_HEAD", "SHORT_TAIL", "..."} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("non-tool summary preview missing %q:\n%s", want, body)
+		}
+	}
+	lines := strings.Split(strings.TrimSpace(body), "\n")
+	last := lines[len(lines)-1]
+	if strings.Contains(last, "...") {
+		t.Fatalf("message <= %d runes should not be truncated: %s", summaryMsgHeadRunes+summaryMsgTailRunes, last)
+	}
+}

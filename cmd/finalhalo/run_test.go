@@ -74,6 +74,8 @@ func TestRunTask(t *testing.T) {
 			}
 		case "budget":
 			delta = `{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"agent","arguments":"{\"op\":\"budget\"}"}}]}`
+		case "empty":
+			delta = `{"content":"   "}`
 		case "interrupt":
 			cancel()
 			<-r.Context().Done()
@@ -168,6 +170,7 @@ func TestRunTask(t *testing.T) {
 			t.Fatalf("expected token_overshoot=7, got rec=%+v err=%v", rec, err)
 		}
 	}
+	check(1, "failed", "empty")
 	t.Setenv("FINALHALO_ROOT_SECONDS", "1")
 	check(4, "timeout", "slow")
 	t.Setenv("FINALHALO_ROOT_SECONDS", "30")
