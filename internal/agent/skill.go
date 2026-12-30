@@ -46,7 +46,11 @@ func skillTool() llm.Tool {
 }
 
 func loadSessionSkills(sessionID int64) *skills.Catalog {
-	cat, err := skills.LoadCached(tools.ResolvePaths(sessionID).Skills)
+	return loadSessionSkillsCtx(context.Background(), sessionID)
+}
+
+func loadSessionSkillsCtx(ctx context.Context, sessionID int64) *skills.Catalog {
+	cat, err := skills.LoadCached(tools.ResolvePathsCtx(ctx, sessionID).Skills)
 	if err != nil {
 		logging.L("agent").Warn("加载本地技能目录失败", "event", "skills.load_error", "err", err)
 		return nil
@@ -59,7 +63,7 @@ func (a *Agent) skill(ctx context.Context, sessionID int64, call llm.ToolCall) t
 	if err := json.Unmarshal([]byte(call.Function.Arguments), &in); err != nil {
 		return tools.Failure("skill", "技能参数 JSON 无效")
 	}
-	cat := loadSessionSkills(sessionID)
+	cat := loadSessionSkillsCtx(ctx, sessionID)
 	if cat == nil || len(cat.Skills) == 0 {
 		return tools.Failure("skill", "本地未检测到可用技能目录")
 	}

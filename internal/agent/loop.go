@@ -161,6 +161,12 @@ func (a *Agent) Exploration() Exploration {
 	return a.explore
 }
 
+// ContextSettings 返回运行记录的上下文配置快照（与 API 元数据保持一致）。
+func (a *Agent) ContextSettings() (contextWindow, maxOutputTokens, keepRecent int) {
+	cfg := a.comp.Config()
+	return cfg.ContextWindow, cfg.MaxOutputTokens, cfg.KeepRecent
+}
+
 // NewConfigured 用应用启动配置初始化工具和压缩器。提示词和预算仍由入口按需设置。
 func NewConfigured(cfg config.Config, db *store.Store) *Agent {
 	tools.SetConfig(cfg)
@@ -526,6 +532,13 @@ func (a *Agent) run(ctx context.Context, sessionID int64, userText, promptName s
 
 	p := prompt.Get(promptName)
 
+	// 运行上下文未显式绑定时，回读会话持久化工作目录（覆盖 TUI 恢复与直接 Agent.Run 调用）。
+	if _, ok := tools.WorkdirFromContext(ctx, sessionID); !ok && sessionID > 0 {
+		if wd, err := a.store.GetSessionWorkdir(sessionID); err == nil && strings.TrimSpace(wd) != "" {
+			ctx = tools.WithSessionWorkdir(ctx, sessionID, wd)
+		}
+	}
+
 	// 持续会话根 Run（含无工具的 controller 与 single_agent）统一创建任务级账本并约束 Token/墙钟。
 	var pool *budget.Pool
 	if ex := budget.FromContext(ctx); ex != nil {
@@ -624,7 +637,7 @@ func (a *Agent) run(ctx context.Context, sessionID int64, userText, promptName s
 	defs := toolDefsWithOptions(p.ToolCall, isSub, allowSubagents)
 	if p.ToolCall && !p.Once {
 		defs = append(defs, historyTool())
-		if cat := loadSessionSkills(sessionID); cat != nil && len(cat.Skills) > 0 {
+		if cat := loadSessionSkillsCtx(ctx, sessionID); cat != nil && len(cat.Skills) > 0 {
 			defs = append(defs, skillTool())
 		}
 	}
@@ -974,7 +987,8 @@ func (a *Agent) RunOnce(ctx context.Context, userText, promptName string, cb Cal
 	log.Info("RunOnce 开始", "event", "run_once.start", "prompt", promptName, "user_bytes", len(userText))
 
 	isSub := tools.IsSubagent(ctx)
-	defs := toolDefs(p.ToolCall, isSub)
+	allowSubagents := !isSub && !p.DisableSubagents
+	defs := toolDefsWithOptions(p.ToolCall, isSub, allowSubagents)
 	policy := newToolPolicy(p, isSub, defs)
 	msgs := []llm.Message{
 		{Role: llm.RoleSystem, Content: a.systemPromptFor(promptName, p, isSub)},

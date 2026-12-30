@@ -23,8 +23,8 @@ var bootstrapNow = time.Now
 
 // buildBootstrapSnapshot 采集极简 Turn-0 静态启动快照（仅在会话首次运行时执行并冻结落库）：
 // 运行环境指纹、内置技能分类概览（零 fork）、AGENTS.md 项目规范。
-func buildBootstrapSnapshot(_ context.Context, sessionID int64) string {
-	workdir := tools.ResolvePaths(sessionID).Session
+func buildBootstrapSnapshot(ctx context.Context, sessionID int64) string {
+	workdir := tools.ResolvePathsCtx(ctx, sessionID).Session
 	if workdir == "" {
 		if cwd, err := os.Getwd(); err == nil {
 			workdir = cwd
@@ -38,7 +38,7 @@ func buildBootstrapSnapshot(_ context.Context, sessionID int64) string {
 		runtime.GOOS, runtime.GOARCH, workdir, bootstrapNow().Format("2006-01-02"))
 
 	// 2. 内置技能分类概览（零 fork 直接读 catalog.json / registry.yaml / SKILL.md）
-	if cat := loadSessionSkills(sessionID); cat != nil && len(cat.Skills) > 0 {
+	if cat := loadSessionSkillsCtx(ctx, sessionID); cat != nil && len(cat.Skills) > 0 {
 		if summary := cat.CategorySummary(); summary != "" && len(summary) <= bootstrapMaxCategories {
 			b.WriteString("\n[可用技能分类]（内置 skill 工具：op=search 语义检索 / op=list 按分类列举，命中后用 read_file 读返回的 SKILL.md 路径）\n")
 			b.WriteString(summary)

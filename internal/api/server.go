@@ -259,28 +259,25 @@ func (s *Server) startRun(sessionID int64, opts runOptions) (*infra.RunHandle, *
 			h.Finish("failed", err.Error(), "", store.RunUsage{}, 0)
 			return nil, nil, err
 		}
+	} else if fresh, ferr := s.db.GetSessionMeta(sessionID); ferr != nil {
+		h.Finish("failed", ferr.Error(), "", store.RunUsage{}, 0)
+		return nil, nil, ferr
+	} else {
+		// 以取得会话执行权后的最新落盘目录为准，避免并发的上一轮更新产生陈旧快照。
+		workdir = fresh.Workdir
 	}
-	tools.SetSessionWorkdir(sessionID, workdir)
 	ctx, cancel := context.WithCancel(s.ctx)
 	h.SetCancel(cancel)
-	allowSubagents := !prof.DisableSubagents
-	h.SetConfigMeta(map[string]any{
-		"context_window":    s.cfg.Context.ContextWindow,
-		"max_output_tokens": s.cfg.Context.MaxOutputTokens,
-		"keep_recent":       s.cfg.Context.KeepRecent,
-		"budget_tokens":     bt,
-		"budget_seconds":    bs,
-		"allow_tools":       prof.ToolCall,
-		"allow_subagents":   allowSubagents,
-		"once":              prof.Once,
-		"permissions": map[string]any{
-			"allow_tools":     prof.ToolCall,
-			"allow_subagents": allowSubagents,
-			"once":            prof.Once,
-		},
-		"client_op_id": h.ClientOpID,
-	})
-	runCtx := h.WithContext(ctx)
+	runMeta := prof.RuntimeMeta()
+	runMeta["context_window"] = s.cfg.Context.ContextWindow
+	runMeta["max_output_tokens"] = s.cfg.Context.MaxOutputTokens
+	runMeta["keep_recent"] = s.cfg.Context.KeepRecent
+	runMeta["workdir"] = workdir
+	runMeta["budget_tokens"] = bt
+	runMeta["budget_seconds"] = bs
+	runMeta["client_op_id"] = h.ClientOpID
+	h.SetConfigMeta(runMeta)
+	runCtx := h.WithContext(tools.WithSessionWorkdir(ctx, sessionID, workdir))
 	h.MarkRunning()
 	s.wg.Add(1)
 	go func() {

@@ -585,4 +585,21 @@ max_concurrent=5`), 0600); err != nil {
 		})
 	}
 	wg.Wait()
+
+	// Context-scoped workdir must isolate same/different sessions without mutating the
+	// global compatibility map.
+	ctxA := WithSessionWorkdir(context.Background(), 101, filepath.Join(dir, "ctx-a"))
+	ctxB := WithSessionWorkdir(context.Background(), 102, filepath.Join(dir, "ctx-b"))
+	if got := ResolvePathsCtx(ctxA, 101).Session; got != filepath.Join(dir, "ctx-a") {
+		t.Fatalf("ctxA session=%q", got)
+	}
+	if got := ResolvePathsCtx(ctxB, 102).Session; got != filepath.Join(dir, "ctx-b") {
+		t.Fatalf("ctxB session=%q", got)
+	}
+	if got := ResolvePathsCtx(ctxA, 102).Session; got != filepath.Join(want.Data, "session-102") {
+		t.Fatalf("ctxA leaked into session 102: %q", got)
+	}
+	if got := ResolvePaths(101).Session; got != filepath.Join(want.Data, "session-101") {
+		t.Fatalf("global map mutated by context binding: %q", got)
+	}
 }

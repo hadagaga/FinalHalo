@@ -452,7 +452,7 @@ func dynSpawn(ctx context.Context, sessionID int64, pool *budget.Pool, in dynIn)
 		return Result{Error: msg + e.Error()}
 	}
 
-	ps := ResolvePaths(sessionID)
+	ps := ResolvePathsCtx(ctx, sessionID)
 	sessDir := ps.Session
 	if sessDir == "" {
 		sessDir = mustAbs(".")

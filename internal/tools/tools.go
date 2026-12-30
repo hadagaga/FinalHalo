@@ -68,7 +68,41 @@ var (
 	sessionWorkdir = map[int64]string{}
 )
 
+type workdirKey struct{}
+
+// workdirEntry 以不可变链保存运行期工作目录覆盖，避免并发会话共享可变全局状态。
+type workdirEntry struct {
+	prev      *workdirEntry
+	sessionID int64
+	dir       string
+}
+
+// WithSessionWorkdir 将指定会话的工作目录绑定到 context，仅对该 sessionID 的工具调用生效。
+// 不改写进程级映射；子会话使用不同 sessionID 时不会继承父会话覆盖。
+func WithSessionWorkdir(ctx context.Context, sessionID int64, dir string) context.Context {
+	dir = strings.TrimSpace(dir)
+	if ctx == nil || sessionID <= 0 || dir == "" {
+		return ctx
+	}
+	prev, _ := ctx.Value(workdirKey{}).(*workdirEntry)
+	return context.WithValue(ctx, workdirKey{}, &workdirEntry{prev: prev, sessionID: sessionID, dir: dir})
+}
+
+// WorkdirFromContext 返回 context 上显式绑定的会话工作目录。
+func WorkdirFromContext(ctx context.Context, sessionID int64) (string, bool) {
+	if ctx == nil || sessionID <= 0 {
+		return "", false
+	}
+	for e, _ := ctx.Value(workdirKey{}).(*workdirEntry); e != nil; e = e.prev {
+		if e.sessionID == sessionID {
+			return e.dir, true
+		}
+	}
+	return "", false
+}
+
 // SetSessionWorkdir 为指定会话登记外部指定的工作目录（空串清除，恢复默认 <Data>/session-<id>）。
+// 仅保留给直接调用工具/测试的兼容路径；运行入口应使用 WithSessionWorkdir 绑定到 context。
 func SetSessionWorkdir(sessionID int64, dir string) {
 	if sessionID <= 0 {
 		return
@@ -115,18 +149,23 @@ type Paths struct {
 	Session string // 当前会话工作目录（sessionID > 0 时为 <Data>/session-<id>）
 }
 
-// ResolvePaths 解析全部运行时目录为绝对路径。sessionID <= 0 时 Session 为空。
-func ResolvePaths(sessionID int64) Paths {
+// ResolvePathsCtx 按运行上下文解析全部运行时目录；context 覆盖优先于兼容全局表。
+func ResolvePathsCtx(ctx context.Context, sessionID int64) Paths {
 	c := getConfig().paths
 	p := Paths{Data: c.DataDir, Memory: c.MemoryDir, Tool: c.ToolDir, Skills: c.SkillsDir}
 	if sessionID > 0 {
 		p.Session = filepath.Join(p.Data, "session-"+strconv.FormatInt(sessionID, 10))
-		if override := SessionWorkdir(sessionID); override != "" {
+		if override, ok := WorkdirFromContext(ctx, sessionID); ok {
+			p.Session = override
+		} else if override := SessionWorkdir(sessionID); override != "" {
 			p.Session = override
 		}
 	}
 	return p
 }
+
+// ResolvePaths 解析全部运行时目录为绝对路径。sessionID <= 0 时 Session 为空。
+func ResolvePaths(sessionID int64) Paths { return ResolvePathsCtx(context.Background(), sessionID) }
 
 func mustAbs(p string) string {
 	if a, err := filepath.Abs(p); err == nil {
@@ -227,7 +266,7 @@ func Execute(ctx context.Context, sessionID int64, name, args string) Result {
 	case ReadFile:
 		r = runReadFile(ctx, sessionID, args)
 	case WriteFile:
-		r = runWriteFile(sessionID, args)
+		r = runWriteFileCtx(ctx, sessionID, args)
 	case Agent:
 		r = runAgent(ctx, sessionID, args)
 	default:
@@ -309,11 +348,15 @@ func parseArgs[T any](raw string) (T, error) {
 // 2. 绝对路径直接使用；
 // 3. 相对路径在会话隔离下锚定到会话目录，否则按当前进程 cwd 解析。
 func resolvePath(p string, sessionID int64) string {
+	return resolvePathCtx(context.Background(), p, sessionID)
+}
+
+func resolvePathCtx(ctx context.Context, p string, sessionID int64) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
 	}
-	ps := ResolvePaths(sessionID)
+	ps := ResolvePathsCtx(ctx, sessionID)
 	prefixes := []struct {
 		prefix string
 		root   string
@@ -338,7 +381,11 @@ func resolvePath(p string, sessionID int64) string {
 
 // applyExecEnv 为子进程注入统一绝对路径环境变量，并在有会话时切换 cwd。
 func applyExecEnv(cmd *exec.Cmd, sessionID int64) {
-	ps := ResolvePaths(sessionID)
+	applyExecEnvCtx(cmd, context.Background(), sessionID)
+}
+
+func applyExecEnvCtx(cmd *exec.Cmd, ctx context.Context, sessionID int64) {
+	ps := ResolvePathsCtx(ctx, sessionID)
 	kv := []string{
 		"FINALHALO_DATA_DIR=" + ps.Data,
 		"FINALHALO_MEMORY_DIR=" + ps.Memory,
@@ -397,7 +444,7 @@ func execCommand(ctx context.Context, sessionID int64, name string, args ...stri
 	defer cancel()
 
 	cmd := exec.CommandContext(cctx, name, args...)
-	applyExecEnv(cmd, sessionID)
+	applyExecEnvCtx(cmd, ctx, sessionID)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -425,8 +472,8 @@ func execCommand(ctx context.Context, sessionID int64, name string, args ...stri
 	cmd.WaitDelay = 2 * time.Second
 
 	limit := maxOutputChars()
-	stdout := processOutput{sessionID: sessionID, limit: limit, diskLeft: maxArchiveBytes}
-	stderr := processOutput{sessionID: sessionID, limit: limit, diskLeft: maxArchiveBytes}
+	stdout := processOutput{ctx: ctx, sessionID: sessionID, limit: limit, diskLeft: maxArchiveBytes}
+	stderr := processOutput{ctx: ctx, sessionID: sessionID, limit: limit, diskLeft: maxArchiveBytes}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	if cmd.ProcessState == nil {
@@ -535,11 +582,11 @@ func runReadFile(ctx context.Context, sessionID int64, rawArgs string) Result {
 	if err != nil {
 		return Result{Error: err.Error()}
 	}
-	resolved := resolvePath(in.Path, sessionID)
+	resolved := resolvePathCtx(ctx, in.Path, sessionID)
 	if resolved == "" {
 		return Result{Error: "path 为空"}
 	}
-	if isCrossSessionHistoryPath(resolved, sessionID) {
+	if isCrossSessionHistoryPathCtx(ctx, resolved, sessionID) {
 		return Result{Error: "禁止跨会话读取其他会话的历史归档目录 history/"}
 	}
 
@@ -618,6 +665,10 @@ func readImageFile(resolved string, raw []byte) Result {
 }
 
 func runWriteFile(sessionID int64, rawArgs string) Result {
+	return runWriteFileCtx(context.Background(), sessionID, rawArgs)
+}
+
+func runWriteFileCtx(ctx context.Context, sessionID int64, rawArgs string) Result {
 	in, err := parseArgs[struct {
 		Path    string  `json:"path"`
 		Content *string `json:"content"`
@@ -628,11 +679,11 @@ func runWriteFile(sessionID int64, rawArgs string) Result {
 	if in.Content == nil {
 		return Result{Error: "write_file 需要字符串参数 content，清空文件请显式传入空字符串"}
 	}
-	resolved := resolvePath(in.Path, sessionID)
+	resolved := resolvePathCtx(ctx, in.Path, sessionID)
 	if resolved == "" {
 		return Result{Error: "path 为空"}
 	}
-	if isProtectedHistoryPath(resolved, sessionID) {
+	if isProtectedHistoryPathCtx(ctx, resolved, sessionID) {
 		return Result{Error: "禁止写入只读历史归档目录 history/"}
 	}
 	if dir := filepath.Dir(resolved); dir != "" && dir != "." {
@@ -640,7 +691,7 @@ func runWriteFile(sessionID int64, rawArgs string) Result {
 			return Result{Error: err.Error()}
 		}
 	}
-	if isProtectedHistoryPath(resolved, sessionID) {
+	if isProtectedHistoryPathCtx(ctx, resolved, sessionID) {
 		return Result{Error: "禁止写入只读历史归档目录 history/"}
 	}
 	if err := replaceText(canonicalForGuard(resolved), *in.Content); err != nil {
@@ -689,21 +740,29 @@ func replaceText(path, content string) error {
 
 // isProtectedHistoryPath 阻止 write_file 修改或覆盖当前会话及同数据目录下其他会话的只读历史归档（history/）。
 func isProtectedHistoryPath(target string, sessionID int64) bool {
-	inHist, _ := classifySessionHistoryPath(target, sessionID)
+	return isProtectedHistoryPathCtx(context.Background(), target, sessionID)
+}
+
+func isProtectedHistoryPathCtx(ctx context.Context, target string, sessionID int64) bool {
+	inHist, _ := classifySessionHistoryPathCtx(ctx, target, sessionID)
 	return inHist
 }
 
 // isCrossSessionHistoryPath 阻止 sessionID > 0 的会话通过 read_file 读取其他会话的 history/ 归档。
 func isCrossSessionHistoryPath(target string, sessionID int64) bool {
+	return isCrossSessionHistoryPathCtx(context.Background(), target, sessionID)
+}
+
+func isCrossSessionHistoryPathCtx(ctx context.Context, target string, sessionID int64) bool {
 	if sessionID <= 0 {
 		return false
 	}
-	inHist, ownSess := classifySessionHistoryPath(target, sessionID)
+	inHist, ownSess := classifySessionHistoryPathCtx(ctx, target, sessionID)
 	return inHist && !ownSess
 }
 
-func classifySessionHistoryPath(target string, sessionID int64) (inHistory, isOwn bool) {
-	ps := ResolvePaths(sessionID)
+func classifySessionHistoryPathCtx(ctx context.Context, target string, sessionID int64) (inHistory, isOwn bool) {
+	ps := ResolvePathsCtx(ctx, sessionID)
 	cleanTarget := canonicalForGuard(target)
 	if ps.Session != "" {
 		cleanOwnHist := canonicalForGuard(filepath.Join(ps.Session, "history"))

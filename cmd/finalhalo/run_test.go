@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hadagaga/FinalHalo/internal/prompt"
 	"github.com/hadagaga/FinalHalo/internal/store"
 )
 
@@ -132,6 +133,22 @@ func TestRunTask(t *testing.T) {
 	}
 	if record.BudgetTokens != 10000 || record.BudgetSeconds != 30 {
 		t.Fatalf("run budget: %d tokens, %ds", record.BudgetTokens, record.BudgetSeconds)
+	}
+	if record.PromptName != prompt.DefaultName {
+		t.Fatalf("run prompt_name=%q want default", record.PromptName)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(record.ModelConfig), &meta); err != nil {
+		t.Fatalf("model_config json: %v (%q)", err, record.ModelConfig)
+	}
+	if meta["prompt_name"] != prompt.DefaultName || meta["allow_tools"] != true || meta["allow_subagents"] != true || meta["once"] != false {
+		t.Fatalf("run permissions metadata=%v", meta)
+	}
+	if perms, _ := meta["permissions"].(map[string]any); perms["allow_tools"] != true || perms["allow_subagents"] != true {
+		t.Fatalf("run permissions block=%v", meta["permissions"])
+	}
+	if meta["context_window"] == nil || meta["workdir"] == nil {
+		t.Fatalf("run context/workdir metadata=%v", meta)
 	}
 	out.Reset()
 	if code := runTask(ctx, []string{"--session", "1", "continue"}, nil, &out, &diag); code != 0 || out.String() != "answer\n" {

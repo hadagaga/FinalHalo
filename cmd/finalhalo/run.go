@@ -121,6 +121,19 @@ func taskStatus(ctx context.Context, err error, deadline time.Time) (int, string
 	}
 }
 
+func runConfigMeta(a *agent.Agent, profile prompt.Profile, workdir string, budgetTokens int64, budgetSeconds int, clientOpID string) map[string]any {
+	ctxWindow, maxOut, keepRecent := a.ContextSettings()
+	meta := profile.RuntimeMeta()
+	meta["context_window"] = ctxWindow
+	meta["max_output_tokens"] = maxOut
+	meta["keep_recent"] = keepRecent
+	meta["workdir"] = workdir
+	meta["budget_tokens"] = budgetTokens
+	meta["budget_seconds"] = budgetSeconds
+	meta["client_op_id"] = clientOpID
+	return meta
+}
+
 func taskText(ctx context.Context, args []string, in io.Reader) (string, error) {
 	var text string
 	if len(args) == 1 {
@@ -170,6 +183,7 @@ func (r *result) execute(ctx context.Context, a *agent.Agent, db *store.Store, i
 		r.Session = id
 	}
 	wd := strings.TrimSpace(workdir)
+	newWorkdir := ""
 	if wd != "" {
 		abs, err := filepath.Abs(wd)
 		if err != nil {
@@ -178,31 +192,38 @@ func (r *result) execute(ctx context.Context, a *agent.Agent, db *store.Store, i
 		if err := os.MkdirAll(abs, 0o755); err != nil {
 			return fmt.Errorf("%w: 创建工作目录失败: %v", errInput, err)
 		}
-		if err := db.SetSessionWorkdir(r.Session, abs); err != nil {
-			return err
-		}
+		newWorkdir = abs
 		wd = abs
 	} else if stored, err := db.GetSessionWorkdir(r.Session); err == nil {
 		wd = stored
 	}
-	tools.SetSessionWorkdir(r.Session, wd)
+	profile, ok := prompt.Lookup(prompt.DefaultName)
+	if !ok {
+		return fmt.Errorf("%w: 默认运行配置缺失", errInput)
+	}
 
 	// 运行记录与事件落盘；无引擎上下文时 Agent 行为不变。
 	eng := infra.NewEngine(db)
 	x := a.Exploration()
-	h, err := eng.BeginRun(r.Session, "", infra.PauseNone, x.Limits.Tokens, int(x.Limits.Duration/time.Second))
+	h, err := eng.BeginRun(r.Session, prompt.DefaultName, infra.PauseNone, x.Limits.Tokens, int(x.Limits.Duration/time.Second))
 	if err != nil {
 		return err
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	h.SetCancel(cancel)
 	defer cancel()
-	h.SetConfigMeta(map[string]any{"workdir": wd})
-	agentCtx := h.WithContext(runCtx)
+	if newWorkdir != "" {
+		if err := db.SetSessionWorkdir(r.Session, newWorkdir); err != nil {
+			h.Finish("failed", err.Error(), "", store.RunUsage{}, 0)
+			return err
+		}
+	}
+	h.SetConfigMeta(runConfigMeta(a, profile, wd, x.Limits.Tokens, int(x.Limits.Duration/time.Second), ""))
+	agentCtx := h.WithContext(tools.WithSessionWorkdir(runCtx, r.Session, wd))
 	h.MarkRunning()
 	start := time.Now()
 	var runErr error
-	r.Answer, runErr = a.RunWithExploration(agentCtx, r.Session, text, "", x, agent.Callbacks{OnSettled: func(s budget.PoolSnapshot) {
+	r.Answer, runErr = a.RunWithExploration(agentCtx, r.Session, text, prompt.DefaultName, x, agent.Callbacks{OnSettled: func(s budget.PoolSnapshot) {
 		*snap = s
 		h.SetTokenOvershoot(s.TokenOvershoot)
 	}})

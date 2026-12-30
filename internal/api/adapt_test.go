@@ -934,3 +934,88 @@ func TestCancelReplayWhileCancelingNotStopped(t *testing.T) {
 		t.Fatalf("replay while canceling=%d %v", code2, resp2)
 	}
 }
+
+func TestWorkdirLockedWhileSessionActive(t *testing.T) {
+	mock := newMockLLM(t, func(call int, body map[string]any) (string, bool) {
+		switch call {
+		case 0:
+			return toolDelta("wa", "write_file", `{"path":"where.txt","content":"first"}`), false
+		case 1:
+			return finalDelta("done"), false
+		case 2:
+			return toolDelta("wb", "write_file", `{"path":"where.txt","content":"second"}`), false
+		default:
+			return finalDelta("done"), false
+		}
+	})
+	env := newTestEnv(t, mock, nil)
+	dirA := filepath.Join(t.TempDir(), "a")
+	dirB := filepath.Join(t.TempDir(), "b")
+
+	code, sess := doJSON(t, "POST", env.http.URL+"/v1/sessions", map[string]any{"workdir": dirA})
+	if code != http.StatusCreated {
+		t.Fatalf("create=%d %v", code, sess)
+	}
+	sid := num(sess["session_id"])
+
+	code, started := doJSON(t, "POST", fmt.Sprintf("%s/v1/sessions/%d/run", env.http.URL, sid), map[string]any{
+		"text": "RESUME_FIRST", "pause_policy": "before_request", "wait": false,
+	})
+	if code != http.StatusAccepted {
+		t.Fatalf("start=%d %v", code, started)
+	}
+	runID := num(started["run_id"])
+	waitState(t, env.http.URL, sid, "paused", 5*time.Second)
+
+	// 活跃运行期间修改会话 workdir 必须被拒绝，且不得污染当前运行的目录绑定。
+	code, conflict := doJSON(t, "POST", fmt.Sprintf("%s/v1/sessions/%d/run", env.http.URL, sid), map[string]any{
+		"text": "WRITE_SECOND", "workdir": dirB, "wait": true,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("expected 409 while active, got %d %v", code, conflict)
+	}
+	_, meta := doJSON(t, "GET", fmt.Sprintf("%s/v1/sessions/%d", env.http.URL, sid), nil)
+	if meta["workdir"] != dirA {
+		t.Fatalf("workdir changed while active: %v", meta["workdir"])
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if time.Now().After(deadline) {
+			t.Fatalf("active run timeout; stream=%d", mock.streamCount())
+		}
+		_, st := doJSON(t, "GET", fmt.Sprintf("%s/v1/sessions/%d/status", env.http.URL, sid), nil)
+		switch st["state"] {
+		case "paused":
+			if code, _ := doJSON(t, "POST", fmt.Sprintf("%s/v1/sessions/%d/resume", env.http.URL, sid), nil); code != http.StatusOK {
+				t.Fatalf("resume=%d %v", code, st)
+			}
+		case "completed":
+			goto done
+		case "failed", "canceled", "timeout", "budget_exhausted":
+			t.Fatalf("active run failed: %v", st)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+done:
+	rec := waitRunFinished(t, env.http.URL, runID, 5*time.Second)
+	if rec["status"] != "completed" {
+		t.Fatalf("active run failed: %v", rec)
+	}
+	if b, err := os.ReadFile(filepath.Join(dirA, "where.txt")); err != nil || string(b) != "first" {
+		t.Fatalf("active run wrote to wrong dir: %q err=%v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(dirB, "where.txt")); !os.IsNotExist(err) {
+		t.Fatalf("conflicting request leaked into dirB: %v", err)
+	}
+
+	// 运行结束后的新运行可以切换工作目录并持久化。
+	code, second := doJSON(t, "POST", fmt.Sprintf("%s/v1/sessions/%d/run", env.http.URL, sid), map[string]any{
+		"text": "WRITE_SECOND", "workdir": dirB, "wait": true,
+	})
+	if code != http.StatusOK || second["status"] != "completed" {
+		t.Fatalf("second run=%d %v", code, second)
+	}
+	if b, err := os.ReadFile(filepath.Join(dirB, "where.txt")); err != nil || string(b) != "second" {
+		t.Fatalf("second run workdir mismatch: %q err=%v", b, err)
+	}
+}

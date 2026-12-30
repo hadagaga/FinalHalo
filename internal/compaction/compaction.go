@@ -91,6 +91,14 @@ func (c *Compactor) ContextWindow() int {
 	return c.cfg.ContextWindow
 }
 
+// Config 返回已完成默认值填充的压缩配置副本。
+func (c *Compactor) Config() Config {
+	if c == nil {
+		return Config{}
+	}
+	return c.cfg
+}
+
 func (c *Compactor) effectiveWindow() int { return c.cfg.ContextWindow - c.reservedForOutput() }
 
 // buffer 按有效窗口分级。

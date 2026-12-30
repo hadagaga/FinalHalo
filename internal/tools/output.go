@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ const maxArchiveBytes = 512 << 20
 
 // 每个流独占一个 writer 和归档额度。保留足够的字节以容纳多字节字符。
 type processOutput struct {
+	ctx         context.Context
 	sessionID   int64
 	limit, size int
 	head, tail  bytes.Buffer
@@ -52,7 +54,7 @@ func (o *processOutput) keepTail(p []byte) {
 }
 
 func (o *processOutput) startArchive() {
-	ps := ResolvePaths(o.sessionID)
+	ps := ResolvePathsCtx(o.ctx, o.sessionID)
 	root := ps.Session
 	if root == "" {
 		root = ps.Data

@@ -1232,3 +1232,65 @@ func TestToolPersistFailureSettlesToolInflight(t *testing.T) {
 		t.Fatalf("tool inflight leaked after persist failure: %+v", snap)
 	}
 }
+
+func TestRunUsesPersistedAndContextWorkdirIsolation(t *testing.T) {
+	newDirRun := func(t *testing.T, persistDir, ctxDir, globalDir string) string {
+		t.Helper()
+		s := newScriptable(t,
+			toolCallChunksWithID("wd1", 100, "bash", `{"command":"pwd > where.txt"}`),
+			contentChunks("ok"))
+		a, db := newTestAgent(t, s)
+		sess, err := db.NewSession("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if persistDir != "" {
+			if err := db.SetSessionWorkdir(sess.ID, persistDir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if globalDir != "" {
+			tools.SetSessionWorkdir(sess.ID, globalDir)
+			t.Cleanup(func() { tools.ClearSessionWorkdir(sess.ID) })
+		}
+		ctx := context.Background()
+		if ctxDir != "" {
+			ctx = tools.WithSessionWorkdir(ctx, sess.ID, ctxDir)
+		}
+		if out, err := a.Run(ctx, sess.ID, "go", "", Callbacks{}); err != nil || out != "ok" {
+			t.Fatalf("run out=%q err=%v", out, err)
+		}
+		target := persistDir
+		if ctxDir != "" {
+			target = ctxDir
+		}
+		if target == "" {
+			t.Fatal("target dir required")
+		}
+		b, err := os.ReadFile(filepath.Join(target, "where.txt"))
+		if err != nil {
+			t.Fatalf("read target %s: %v", target, err)
+		}
+		return string(b)
+	}
+	realDir := func(t *testing.T, dir string) string {
+		t.Helper()
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			return real
+		}
+		return dir
+	}
+
+	// 仅数据库持久化目录可用：TUI/直接调用 Agent.Run 无显式 context 绑定时也必须生效。
+	dir := realDir(t, t.TempDir())
+	if got := newDirRun(t, dir, "", ""); strings.TrimSpace(got) != dir {
+		t.Fatalf("persisted workdir not used: %q want %q", got, dir)
+	}
+
+	// 显式 context 目录优先于兼容全局表，避免同进程残留全局覆盖污染运行。
+	ctxDir := realDir(t, t.TempDir())
+	conflict := t.TempDir()
+	if got := newDirRun(t, t.TempDir(), ctxDir, conflict); strings.TrimSpace(got) != ctxDir {
+		t.Fatalf("context workdir did not win over global: %q want %q", got, ctxDir)
+	}
+}

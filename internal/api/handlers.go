@@ -14,7 +14,6 @@ import (
 	"github.com/hadagaga/FinalHalo/internal/infra"
 	"github.com/hadagaga/FinalHalo/internal/llm"
 	"github.com/hadagaga/FinalHalo/internal/store"
-	"github.com/hadagaga/FinalHalo/internal/tools"
 )
 
 func (s *Server) routes() {
@@ -160,9 +159,6 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if wd != "" {
-		tools.SetSessionWorkdir(sess.ID, wd)
-	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"session_id": sess.ID, "title": sess.Title, "workdir": wd, "client_op_id": opID,
 	})
@@ -208,7 +204,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		"session_id": meta.ID, "id": meta.ID, "title": meta.Title, "workdir": meta.Workdir,
 		"parent_session_id": meta.ParentSessionID, "split_from_message_id": meta.SplitFromMessageID,
 		"client_op_id": meta.ClientOpID,
-		"created_at": meta.CreatedAt, "state": state, "active": active, "paused": paused, "canceled": canceled,
+		"created_at":   meta.CreatedAt, "state": state, "active": active, "paused": paused, "canceled": canceled,
 	}
 	if latest != nil {
 		resp["latest_run"] = s.runMap(latest)
@@ -321,9 +317,6 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sid = sess.ID
-		if wd != "" {
-			tools.SetSessionWorkdir(sid, wd)
-		}
 		opts.Workdir = "" // 已保存在会话元数据中
 	} else {
 		if _, err := s.db.GetSessionMeta(sid); err != nil {
