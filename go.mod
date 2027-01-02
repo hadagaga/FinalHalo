@@ -5,10 +5,10 @@ go 1.26.0
 require (
 	charm.land/bubbles/v2 v2.2.2
 	charm.land/bubbletea/v2 v2.2.0
-	charm.land/glamour/v2 v2.2.0
+	charm.land/glamour/v2 v2.3.0
 	charm.land/lipgloss/v2 v2.1.1
 	github.com/BurntSushi/toml v1.4.0
-	github.com/charmbracelet/x/ansi v0.12.3
+	github.com/charmbracelet/x/ansi v0.12.4
 	github.com/ncruces/go-sqlite3 v0.39.0
 	github.com/openai/openai-go v1.12.0
 	golang.org/x/image v0.49.0
